@@ -10,7 +10,7 @@ CaptureEngineState gCapture{};
 namespace {
 
 Candidate *FindCandidate(AudioUnit unit) {
-    for (Candidate &candidate : gCandidates) {
+    for (Candidate &candidate : gCapture.candidates) {
         if (candidate.used && candidate.unit == unit) {
             return &candidate;
         }
@@ -119,28 +119,80 @@ bool DescriptionsEqual(const SourceDescription &left,
 }
 
 uint64_t NextSourceGeneration() {
-    gSourceGeneration =
-        (gSourceGeneration + 1) & MSHFActiveSourceToken::kGenerationMask;
-    if (gSourceGeneration == 0) {
-        gSourceGeneration = 1;
+    gCapture.sourceGeneration =
+        (gCapture.sourceGeneration + 1) & MSHFActiveSourceToken::kGenerationMask;
+    if (gCapture.sourceGeneration == 0) {
+        gCapture.sourceGeneration = 1;
     }
-    return gSourceGeneration;
+    return gCapture.sourceGeneration;
 }
 
 SourceDrainHandle CurrentDrainHandle() {
-    if (!gDrainingSource) {
+    if (!gCapture.drainingSource) {
         return {};
     }
-    return {gDrainingSource,
-            gDrainingSource->sourceGeneration.load(std::memory_order_acquire)};
+    return {gCapture.drainingSource, gCapture.drainingSourceGeneration};
+}
+
+uint32_t SourceSlotIndex(const CaptureSource *source) {
+    return static_cast<uint32_t>(source - gCapture.sourceSlots);
+}
+
+void QuarantineSource(SourceDrainHandle handle) {
+    if (!handle.source || handle.sourceGeneration == 0 ||
+        handle.source < gCapture.sourceSlots ||
+        handle.source >= gCapture.sourceSlots + kSourceSlotCount ||
+        handle.source->sourceGeneration.load(std::memory_order_acquire) !=
+            handle.sourceGeneration) {
+        return;
+    }
+    const uint32_t slot = SourceSlotIndex(handle.source);
+    if (!gCapture.sourceQuarantined[slot] ||
+        gCapture.quarantinedGeneration[slot] != handle.sourceGeneration) {
+        gCapture.sourceQuarantined[slot] = true;
+        gCapture.quarantinedGeneration[slot] = handle.sourceGeneration;
+        ++gCapture.sourceQuarantineCount;
+    }
+}
+
+void ReapQuarantine(SourceDrainHandle handle) {
+    if (!handle.source || handle.source < gCapture.sourceSlots ||
+        handle.source >= gCapture.sourceSlots + kSourceSlotCount) {
+        return;
+    }
+    const uint32_t slot = SourceSlotIndex(handle.source);
+    if (gCapture.sourceQuarantined[slot] &&
+        gCapture.quarantinedGeneration[slot] == handle.sourceGeneration &&
+        (handle.source->gate.load(std::memory_order_acquire) &
+         kGateCountMask) == 0) {
+        gCapture.sourceQuarantined[slot] = false;
+        gCapture.quarantinedGeneration[slot] = 0;
+    }
+}
+
+CaptureSource *FindReusableSourceSlot(uint32_t *slotIndex) {
+    for (uint32_t offset = 0; offset < kSourceSlotCount; ++offset) {
+        const uint32_t candidateSlot =
+            (gCapture.nextSourceSlot + offset) % kSourceSlotCount;
+        CaptureSource *source = &gCapture.sourceSlots[candidateSlot];
+        ReapQuarantine({source,
+                        source->sourceGeneration.load(std::memory_order_acquire)});
+        if (!gCapture.sourceQuarantined[candidateSlot] &&
+            (source->gate.load(std::memory_order_acquire) &
+             kGateCountMask) == 0) {
+            *slotIndex = candidateSlot;
+            return source;
+        }
+    }
+    return nullptr;
 }
 
 void ResetCaptureState() {
-    gSampleWrite.store(0, std::memory_order_relaxed);
-    gSampleRead.store(0, std::memory_order_relaxed);
-    gDescriptorWrite.store(0, std::memory_order_relaxed);
-    gDescriptorRead.store(0, std::memory_order_relaxed);
-    gCaptureFaults.store(0, std::memory_order_relaxed);
+    gCapture.sampleWrite.store(0, std::memory_order_relaxed);
+    gCapture.sampleRead.store(0, std::memory_order_relaxed);
+    gCapture.descriptorWrite.store(0, std::memory_order_relaxed);
+    gCapture.descriptorRead.store(0, std::memory_order_relaxed);
+    gCapture.captureFaults.store(0, std::memory_order_relaxed);
     // Source replacement is a PCM discontinuity, but not necessarily a
     // playback stop. Preserve an already-qualified activity latch so a short
     // AudioUnit teardown/recreation does not emit a false Silence frame. The
@@ -150,19 +202,20 @@ void ResetCaptureState() {
 }
 
 bool PendingSourceStillValid() {
-    if (!gPendingSource.valid) {
+    if (!gCapture.pendingSource.valid) {
         return false;
     }
-    Candidate *candidate = FindCandidate(gPendingSource.unit);
+    Candidate *candidate = FindCandidate(gCapture.pendingSource.unit);
     return candidate && candidate->initialized &&
-           candidate->generation == gPendingSource.candidateGeneration;
+           candidate->generation == gCapture.pendingSource.candidateGeneration;
 }
 
 void ContinueTransition();
 
-void ScheduleTransitionPoll() {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC),
-                   gControlQueue, ^{
+void ScheduleTransitionPoll(uint64_t delayNs) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 static_cast<int64_t>(delayNs)),
+                   gRuntime.controlQueue, ^{
                      ContinueTransition();
                    });
 }
@@ -173,45 +226,67 @@ void ScheduleTransitionPoll() {
 /// Synchronization: Publishes a fully initialized immutable source slot with
 /// one release-store to the active token. The render thread never waits.
 void ContinueTransition() {
-    if (!gTransitionScheduled) {
+    if (!gCapture.transitionScheduled) {
         return;
     }
-    if (gDrainingSource &&
-        (gDrainingSource->gate.load(std::memory_order_acquire) &
+    if (gCapture.drainingSource &&
+        (gCapture.drainingSource->gate.load(std::memory_order_acquire) &
          kGateCountMask) != 0) {
-        ScheduleTransitionPoll();
+        const uint64_t elapsedNs =
+            MonotonicNanoseconds() - gCapture.transitionStartNs;
+        if (MSHFLifecyclePolicy::ShouldQuarantine(elapsedNs)) {
+            QuarantineSource(CurrentDrainHandle());
+            ScheduleTransitionPoll(MSHFLifecyclePolicy::kQuarantinePollNs);
+        } else {
+            ScheduleTransitionPoll(
+                MSHFLifecyclePolicy::NextDelay(&gCapture.transitionBackoff));
+        }
         return;
     }
 
-    ++gStreamEpoch;
+    ReapQuarantine(CurrentDrainHandle());
+
+    uint32_t sourceSlot = 0;
+    CaptureSource *source = nullptr;
+    if (PendingSourceStillValid()) {
+        source = FindReusableSourceSlot(&sourceSlot);
+        if (!source) {
+            ScheduleTransitionPoll(MSHFLifecyclePolicy::kQuarantinePollNs);
+            return;
+        }
+    }
+
+    ++gCapture.streamEpoch;
     ResetCaptureState();
 
-    gDrainingSource = nullptr;
-    gTransitionScheduled = false;
-    if (!PendingSourceStillValid()) {
-        memset(&gPendingSource, 0, sizeof(gPendingSource));
+    gCapture.drainingSource = nullptr;
+    gCapture.drainingSourceGeneration = 0;
+    gCapture.transitionScheduled = false;
+    gCapture.transitionStartNs = 0;
+    gCapture.transitionBackoff = {};
+    if (!source) {
+        memset(&gCapture.pendingSource, 0, sizeof(gCapture.pendingSource));
         return;
     }
 
-    uint32_t sourceSlot = gNextSourceSlot;
-    CaptureSource *source = &gSourceSlots[sourceSlot];
-    gNextSourceSlot = (sourceSlot + 1) % kSourceSlotCount;
+    gCapture.nextSourceSlot = (sourceSlot + 1) % kSourceSlotCount;
     uint64_t sourceGeneration = NextSourceGeneration();
-    source->unit = gPendingSource.unit;
-    source->candidateGeneration = gPendingSource.candidateGeneration;
-    source->streamEpoch = gStreamEpoch;
-    source->bus = gPendingSource.bus;
-    source->format = gPendingSource.format;
-    source->layout = gPendingSource.layout;
-    source->maximumFrames = gPendingSource.maximumFrames;
+    source->unit = gCapture.pendingSource.unit;
+    source->candidateGeneration = gCapture.pendingSource.candidateGeneration;
+    source->streamEpoch = gCapture.streamEpoch;
+    source->bus = gCapture.pendingSource.bus;
+    source->format = gCapture.pendingSource.format;
+    source->layout = gCapture.pendingSource.layout;
+    source->maximumFrames = gCapture.pendingSource.maximumFrames;
     source->sourceGeneration.store(sourceGeneration,
                                    std::memory_order_release);
     source->gate.store(0, std::memory_order_release);
-    gActiveSourceToken.store(
+    gCapture.activeSourceToken.store(
         MSHFActiveSourceToken::Encode(sourceSlot, sourceGeneration),
         std::memory_order_release);
-    gCaptureEnabled.store(gClientCount > 0, std::memory_order_release);
-    memset(&gPendingSource, 0, sizeof(gPendingSource));
+    gCapture.captureEnabled.store(ClientCountOnControlQueue() > 0,
+                                  std::memory_order_release);
+    memset(&gCapture.pendingSource, 0, sizeof(gCapture.pendingSource));
 }
 
 void SelectCandidate(Candidate *candidate) {
@@ -327,39 +402,53 @@ CaptureSource *SourceForToken(uint64_t token, uint64_t *generation) {
     if (generation) {
         *generation = decodedGeneration;
     }
-    return &gSourceSlots[slotIndex];
+    return &gCapture.sourceSlots[slotIndex];
 }
 
 CaptureSource *ActiveSourceOnControlQueue() {
     uint64_t generation = 0;
     CaptureSource *source = SourceForToken(
-        gActiveSourceToken.load(std::memory_order_acquire), &generation);
+        gCapture.activeSourceToken.load(std::memory_order_acquire), &generation);
     return source && source->sourceGeneration.load(std::memory_order_acquire) ==
                          generation
                ? source
                : nullptr;
 }
 
-void WaitForSourceDrain(SourceDrainHandle handle) {
+bool WaitForSourceDrain(SourceDrainHandle handle) {
     if (!handle.source || handle.sourceGeneration == 0) {
-        return;
+        return true;
     }
-    uint32_t spins = 0;
+    uint32_t yields = 0;
+    const uint64_t startNs = MonotonicNanoseconds();
+    MSHFLifecyclePolicy::Backoff backoff{};
     while (handle.source->sourceGeneration.load(std::memory_order_acquire) ==
                handle.sourceGeneration &&
            (handle.source->gate.load(std::memory_order_acquire) &
             kGateCountMask) != 0) {
-        if (spins++ < 100) {
+        if (yields++ < MSHFLifecyclePolicy::kFastYieldCount) {
             sched_yield();
         } else {
-            usleep(50);
+            const uint64_t elapsedNs = MonotonicNanoseconds() - startNs;
+            if (MSHFLifecyclePolicy::ShouldQuarantine(elapsedNs)) {
+                RunControlSync(^{
+                  QuarantineSource(handle);
+                  ++gCapture.sourceDrainTimeoutCount;
+                });
+                return false;
+            }
+            const uint64_t delayNs =
+                MSHFLifecyclePolicy::NextDelay(&backoff);
+            usleep(static_cast<useconds_t>(
+                std::max<uint64_t>(delayNs / 1000, 1)));
         }
     }
+    return true;
 }
 
 Candidate *NewestInitializedCandidate() {
     Candidate *newest = nullptr;
-    for (Candidate &candidate : gCandidates) {
+    for (Candidate &candidate : gCapture.candidates) {
         if (candidate.used && candidate.initialized &&
             (!newest || candidate.order > newest->order)) {
             newest = &candidate;
@@ -379,7 +468,7 @@ bool DescribeBestSource(Candidate *preferred,
 
     Candidate *best = nullptr;
     SourceDescription bestDescription{};
-    for (Candidate &candidate : gCandidates) {
+    for (Candidate &candidate : gCapture.candidates) {
         if (&candidate == preferred || !candidate.used ||
             !candidate.initialized || (best && candidate.order <= best->order)) {
             continue;
@@ -423,79 +512,84 @@ bool SourceMatchesDescription(const CaptureSource *source,
 SourceDrainHandle BeginTransition(const SourceDescription *description) {
     CaptureSource *active = ActiveSourceOnControlQueue();
     if (description) {
-        if (!gTransitionScheduled &&
+        if (!gCapture.transitionScheduled &&
             SourceMatchesDescription(active, *description)) {
-            gCaptureEnabled.store(gClientCount > 0,
+            gCapture.captureEnabled.store(ClientCountOnControlQueue() > 0,
                                   std::memory_order_release);
             return CurrentDrainHandle();
         }
-        if (gTransitionScheduled &&
-            DescriptionsEqual(gPendingSource, *description)) {
+        if (gCapture.transitionScheduled &&
+            DescriptionsEqual(gCapture.pendingSource, *description)) {
             return CurrentDrainHandle();
         }
-    } else if ((!gTransitionScheduled && !active) ||
-               (gTransitionScheduled && !gPendingSource.valid)) {
-        gCaptureEnabled.store(false, std::memory_order_release);
+    } else if ((!gCapture.transitionScheduled && !active) ||
+               (gCapture.transitionScheduled && !gCapture.pendingSource.valid)) {
+        gCapture.captureEnabled.store(false, std::memory_order_release);
         return CurrentDrainHandle();
     }
 
     if (description) {
-        gPendingSource = *description;
+        gCapture.pendingSource = *description;
     } else {
-        memset(&gPendingSource, 0, sizeof(gPendingSource));
+        memset(&gCapture.pendingSource, 0, sizeof(gCapture.pendingSource));
     }
-    gCaptureEnabled.store(false, std::memory_order_release);
+    gCapture.captureEnabled.store(false, std::memory_order_release);
     uint64_t activeToken =
-        gActiveSourceToken.exchange(0, std::memory_order_acq_rel);
+        gCapture.activeSourceToken.exchange(0, std::memory_order_acq_rel);
     uint64_t activeGeneration = 0;
     CaptureSource *publishedSource =
         SourceForToken(activeToken, &activeGeneration);
     SourceDrainHandle drainHandle{publishedSource, activeGeneration};
     if (publishedSource) {
         CloseGate(publishedSource);
-        gDrainingSource = publishedSource;
-    } else if (gTransitionScheduled) {
+        gCapture.drainingSource = publishedSource;
+        gCapture.drainingSourceGeneration = activeGeneration;
+    } else if (gCapture.transitionScheduled) {
         drainHandle = CurrentDrainHandle();
     }
 
-    if (!gTransitionScheduled) {
-        gTransitionScheduled = true;
+    if (!gCapture.transitionScheduled) {
+        gCapture.transitionScheduled = true;
+        gCapture.transitionStartNs = MonotonicNanoseconds();
+        gCapture.transitionBackoff = {};
         ContinueTransition();
     }
     return drainHandle;
 }
 
-void RegisterCandidate(AudioUnit unit, bool initialized) {
+bool RegisterCandidate(AudioUnit unit, bool initialized) {
     if (!IsEligibleUnit(unit)) {
-        return;
+        return false;
     }
     Candidate *candidate = FindCandidate(unit);
     if (!candidate) {
-        for (Candidate &slot : gCandidates) {
+        for (Candidate &slot : gCapture.candidates) {
             if (!slot.used) {
                 candidate = &slot;
                 memset(candidate, 0, sizeof(*candidate));
                 candidate->unit = unit;
                 candidate->used = true;
-                candidate->generation = ++gCandidateGeneration;
+                candidate->generation = ++gCapture.candidateGeneration;
                 break;
             }
         }
     }
     if (!candidate) {
-        return;
+        ++gCapture.candidateSaturationCount;
+        return false;
     }
 
     bool becameInitialized = initialized && !candidate->initialized;
     if (!becameInitialized) {
-        return;
+        return true;
     }
     candidate->initialized = true;
-    candidate->order = ++gCandidateOrder;
+    candidate->order = ++gCapture.candidateOrder;
     SourceDescription description{};
     if (DescribeSource(candidate, &description)) {
         SelectCandidate(candidate);
     }
+    return true;
 }
 
 void RequestRefreshForPropertyChange(AudioUnit unit) {
@@ -507,12 +601,12 @@ void RequestRefreshForPropertyChange(AudioUnit unit) {
     bool activeCandidate = active && active->unit == unit &&
                            active->candidateGeneration ==
                                candidate->generation;
-    bool pendingCandidate = gPendingSource.valid &&
-                            gPendingSource.unit == unit &&
-                            gPendingSource.candidateGeneration ==
+    bool pendingCandidate = gCapture.pendingSource.valid &&
+                            gCapture.pendingSource.unit == unit &&
+                            gCapture.pendingSource.candidateGeneration ==
                                 candidate->generation;
     if (activeCandidate || pendingCandidate || !active) {
-        gRefreshRequested.store(true, std::memory_order_release);
+        gCapture.refreshRequested.store(true, std::memory_order_release);
     }
 }
 
@@ -523,17 +617,24 @@ CandidateRollback DeactivateCandidate(AudioUnit unit) {
     }
     CandidateRollback rollback{candidate, *candidate, {}};
     SourceDrainHandle existingDrain{};
-    if (gDrainingSource && gDrainingSource->unit == unit) {
-        existingDrain = {
-            gDrainingSource,
-            gDrainingSource->sourceGeneration.load(std::memory_order_acquire)};
+    if (gCapture.drainingSource && gCapture.drainingSource->unit == unit) {
+        existingDrain = CurrentDrainHandle();
+    } else {
+        for (uint32_t slot = 0; slot < kSourceSlotCount; ++slot) {
+            CaptureSource *source = &gCapture.sourceSlots[slot];
+            if (gCapture.sourceQuarantined[slot] && source->unit == unit) {
+                existingDrain = {source,
+                                 gCapture.quarantinedGeneration[slot]};
+                break;
+            }
+        }
     }
     CaptureSource *active = ActiveSourceOnControlQueue();
     bool wasActive = active && active->unit == unit;
     candidate->initialized = false;
-    candidate->generation = ++gCandidateGeneration;
+    candidate->generation = ++gCapture.candidateGeneration;
 
-    if (wasActive || (gPendingSource.valid && gPendingSource.unit == unit)) {
+    if (wasActive || (gCapture.pendingSource.valid && gCapture.pendingSource.unit == unit)) {
         Candidate *replacement = NewestInitializedCandidate();
         SourceDescription description{};
         SourceDrainHandle newDrain =
@@ -560,6 +661,12 @@ void RestoreCandidate(const CandidateRollback &rollback) {
     }
 }
 
+void RestoreCandidateWithoutPublication(const CandidateRollback &rollback) {
+    if (rollback.candidate) {
+        *rollback.candidate = rollback.previous;
+    }
+}
+
 void CommitCandidateDeactivation(const CandidateRollback &rollback,
                                  bool dispose) {
     if (!rollback.candidate || !dispose) {
@@ -577,12 +684,12 @@ void RefreshActiveSource() {
     SourceDescription description{};
     if (DescribeBestSource(candidate, &description)) {
         if (SourceMatchesDescription(active, description) ||
-            (gTransitionScheduled &&
-             DescriptionsEqual(gPendingSource, description))) {
+            (gCapture.transitionScheduled &&
+             DescriptionsEqual(gCapture.pendingSource, description))) {
             return;
         }
         BeginTransition(&description);
-    } else if (active || gTransitionScheduled || gPendingSource.valid) {
+    } else if (active || gCapture.transitionScheduled || gCapture.pendingSource.valid) {
         BeginTransition(nullptr);
     }
 }
@@ -599,21 +706,21 @@ void CaptureRenderedAudio(CaptureSource *source,
                           AudioUnitRenderActionFlags actionFlags,
                           UInt32 frames, const AudioBufferList *buffers) {
     if (!ValidateBuffers(source, frames, buffers)) {
-        gCaptureFaults.fetch_or(CaptureFaultInvalidBuffer,
+        gCapture.captureFaults.fetch_or(CaptureFaultInvalidBuffer,
                                 std::memory_order_release);
-        gRefreshRequested.store(true, std::memory_order_release);
+        gCapture.refreshRequested.store(true, std::memory_order_release);
         return;
     }
 
     uint64_t descriptorWrite =
-        gDescriptorWrite.load(std::memory_order_relaxed);
+        gCapture.descriptorWrite.load(std::memory_order_relaxed);
     uint64_t descriptorRead =
-        gDescriptorRead.load(std::memory_order_acquire);
-    uint64_t sampleWrite = gSampleWrite.load(std::memory_order_relaxed);
-    uint64_t sampleRead = gSampleRead.load(std::memory_order_acquire);
+        gCapture.descriptorRead.load(std::memory_order_acquire);
+    uint64_t sampleWrite = gCapture.sampleWrite.load(std::memory_order_relaxed);
+    uint64_t sampleRead = gCapture.sampleRead.load(std::memory_order_acquire);
     if (descriptorWrite - descriptorRead >= kDescriptorCapacity ||
         sampleWrite - sampleRead + frames > kRingCapacity) {
-        gCaptureFaults.fetch_or(CaptureFaultRingOverrun,
+        gCapture.captureFaults.fetch_or(CaptureFaultRingOverrun,
                                 std::memory_order_release);
         return;
     }
@@ -622,21 +729,21 @@ void CaptureRenderedAudio(CaptureSource *source,
         (actionFlags & kAudioUnitRenderAction_OutputIsSilence) != 0;
     uint32_t ringOffset = (uint32_t)(sampleWrite % kRingCapacity);
     uint32_t firstCount = std::min(frames, kRingCapacity - ringOffset);
-    WriteCapturedSegment(source, buffers, 0, gSampleRing + ringOffset,
+    WriteCapturedSegment(source, buffers, 0, gCapture.sampleRing + ringOffset,
                          firstCount, silence);
     if (firstCount < frames) {
-        WriteCapturedSegment(source, buffers, firstCount, gSampleRing,
+        WriteCapturedSegment(source, buffers, firstCount, gCapture.sampleRing,
                              frames - firstCount, silence);
     }
 
     QuantumDescriptor &descriptor =
-        gDescriptorRing[descriptorWrite % kDescriptorCapacity];
+        gCapture.descriptorRing[descriptorWrite % kDescriptorCapacity];
     descriptor.streamEpoch = source->streamEpoch;
     descriptor.sampleStart = sampleWrite;
     descriptor.frameCount = frames;
     descriptor.flags = silence ? QuantumFlagSilence : 0;
-    gSampleWrite.store(sampleWrite + frames, std::memory_order_relaxed);
-    gDescriptorWrite.store(descriptorWrite + 1, std::memory_order_release);
+    gCapture.sampleWrite.store(sampleWrite + frames, std::memory_order_relaxed);
+    gCapture.descriptorWrite.store(descriptorWrite + 1, std::memory_order_release);
 }
 
 /// Drains complete descriptors on the serial control queue and feeds the
@@ -644,67 +751,67 @@ void CaptureRenderedAudio(CaptureSource *source,
 /// the gate's latched state and breaking incomplete qualification evidence.
 void DrainAudioRing(uint64_t now) {
     uint32_t captureFaults =
-        gCaptureFaults.exchange(0, std::memory_order_acq_rel);
+        gCapture.captureFaults.exchange(0, std::memory_order_acq_rel);
     if (captureFaults != 0) {
         uint64_t descriptorEnd =
-            gDescriptorWrite.load(std::memory_order_acquire);
-        uint64_t sampleEnd = gSampleRead.load(std::memory_order_relaxed);
+            gCapture.descriptorWrite.load(std::memory_order_acquire);
+        uint64_t sampleEnd = gCapture.sampleRead.load(std::memory_order_relaxed);
         if (descriptorEnd > 0) {
             const QuantumDescriptor &last =
-                gDescriptorRing[(descriptorEnd - 1) % kDescriptorCapacity];
+                gCapture.descriptorRing[(descriptorEnd - 1) % kDescriptorCapacity];
             sampleEnd = last.sampleStart + last.frameCount;
         }
-        gDescriptorRead.store(descriptorEnd, std::memory_order_release);
-        gSampleRead.store(sampleEnd, std::memory_order_release);
-        gRollingCount = 0;
-        gRollingWrite = 0;
-        gActivityAccumulator.Reset();
-        gActivityGate.BreakContinuity();
-        gLastAnalysisNs = 0;
-        gDSPDiscontinuity = true;
-        if (gLastAudioNs) {
-            gActivityGate.ObserveCaptureAge(now - gLastAudioNs);
+        gCapture.descriptorRead.store(descriptorEnd, std::memory_order_release);
+        gCapture.sampleRead.store(sampleEnd, std::memory_order_release);
+        gAnalyzer.rollingCount = 0;
+        gAnalyzer.rollingWrite = 0;
+        gAnalyzer.activityAccumulator.Reset();
+        gAnalyzer.activityGate.BreakContinuity();
+        gAnalyzer.lastAnalysisNs = 0;
+        gAnalyzer.dspDiscontinuity = true;
+        if (gAnalyzer.lastAudioNs) {
+            gAnalyzer.activityGate.ObserveCaptureAge(now - gAnalyzer.lastAudioNs);
         }
         return;
     }
 
     CaptureSource *source = ActiveSourceOnControlQueue();
     double sampleRate = source ? source->format.mSampleRate : 0;
-    uint64_t read = gDescriptorRead.load(std::memory_order_relaxed);
-    uint64_t write = gDescriptorWrite.load(std::memory_order_acquire);
+    uint64_t read = gCapture.descriptorRead.load(std::memory_order_relaxed);
+    uint64_t write = gCapture.descriptorWrite.load(std::memory_order_acquire);
     bool received = false;
     while (read < write) {
         const QuantumDescriptor &descriptor =
-            gDescriptorRing[read % kDescriptorCapacity];
-        if (descriptor.streamEpoch != gStreamEpoch ||
+            gCapture.descriptorRing[read % kDescriptorCapacity];
+        if (descriptor.streamEpoch != gCapture.streamEpoch ||
             descriptor.frameCount > kMaximumQuantum) {
-            gActivityAccumulator.Reset();
-            gActivityGate.BreakContinuity();
-            gDSPDiscontinuity = true;
+            gAnalyzer.activityAccumulator.Reset();
+            gAnalyzer.activityGate.BreakContinuity();
+            gAnalyzer.dspDiscontinuity = true;
         } else {
             bool silence = (descriptor.flags & QuantumFlagSilence) != 0;
             for (uint32_t index = 0; index < descriptor.frameCount; ++index) {
                 float sample = AppendRollingSample(
                     silence ? 0.0f
-                            : gSampleRing[(descriptor.sampleStart + index) %
+                            : gCapture.sampleRing[(descriptor.sampleStart + index) %
                                           kRingCapacity]);
                 MSHFAudioActivity::Observation observation;
-                if (gActivityAccumulator.Append(sample, sampleRate,
+                if (gAnalyzer.activityAccumulator.Append(sample, sampleRate,
                                                 &observation)) {
-                    gActivityGate.Observe(observation);
+                    gAnalyzer.activityGate.Observe(observation);
                 }
             }
             received = true;
         }
-        gSampleRead.store(descriptor.sampleStart + descriptor.frameCount,
+        gCapture.sampleRead.store(descriptor.sampleStart + descriptor.frameCount,
                           std::memory_order_release);
         ++read;
     }
-    gDescriptorRead.store(read, std::memory_order_release);
+    gCapture.descriptorRead.store(read, std::memory_order_release);
     if (received) {
-        gLastAudioNs = now;
-    } else if (gLastAudioNs) {
-        gActivityGate.ObserveCaptureAge(now - gLastAudioNs);
+        gAnalyzer.lastAudioNs = now;
+    } else if (gAnalyzer.lastAudioNs) {
+        gAnalyzer.activityGate.ObserveCaptureAge(now - gAnalyzer.lastAudioNs);
     }
 }
 

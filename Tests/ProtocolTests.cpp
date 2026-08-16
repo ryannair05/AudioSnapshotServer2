@@ -1,4 +1,5 @@
 #include "../MSHFProtocol.h"
+#include "../RequestPolicy.h"
 
 #include <assert.h>
 #include <stdint.h>
@@ -54,6 +55,33 @@ int main(void) {
                        sizeof(uint32_t)) == 60);
     assert(MSHFReadU16(packet + MSHF_PROTOCOL_HEADER_SIZE +
                        sizeof(uint32_t) + sizeof(uint16_t)) == 10);
+
+    constexpr uint64_t serverInstance = UINT64_C(0xaabbccddeeff0011);
+    MSHFPacketHeader request{};
+    request.type = MSHFMessageTypeSubscribe;
+    request.payloadLength = MSHF_PROTOCOL_SUBSCRIBE_PAYLOAD_SIZE;
+    request.clientSessionID = 7;
+    request.sequence = 1;
+    assert(MSHFRequestPolicy::Classify(request, serverInstance) ==
+           MSHFRequestPolicy::Action::Subscribe);
+    request.sequence = 0;
+    assert(MSHFRequestPolicy::Classify(request, serverInstance) ==
+           MSHFRequestPolicy::Action::Reject);
+
+    request.type = MSHFMessageTypeFeature;
+    request.payloadLength = MSHFFeaturePayloadLength(MSHFFeatureMaskAll);
+    request.serverInstanceID = serverInstance;
+    request.sequence = 2;
+    assert(MSHFRequestPolicy::Classify(request, serverInstance) ==
+           MSHFRequestPolicy::Action::Reject);
+
+    request.type = MSHFMessageTypeUnsubscribe;
+    request.payloadLength = 0;
+    assert(MSHFRequestPolicy::Classify(request, serverInstance) ==
+           MSHFRequestPolicy::Action::Unsubscribe);
+    request.serverInstanceID = 0;
+    assert(MSHFRequestPolicy::Classify(request, serverInstance) ==
+           MSHFRequestPolicy::Action::Reject);
 
     uint8_t mutated[MSHF_PROTOCOL_MAX_PACKET_SIZE];
     memcpy(mutated, packet, sizeof(packet));

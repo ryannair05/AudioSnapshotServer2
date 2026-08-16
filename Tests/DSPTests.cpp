@@ -11,6 +11,7 @@ namespace {
 constexpr vDSP_Length kFrames = 2048;
 constexpr vDSP_Length kHalfFrames = kFrames / 2;
 constexpr vDSP_Length kLog2Frames = 11;
+static_assert((1u << kLog2Frames) == kFrames);
 
 } // namespace
 
@@ -31,25 +32,14 @@ int main(void) {
     vDSP_hann_window(window, kFrames, vDSP_HANN_DENORM);
     vDSP_vmul(input, 1, window, 1, input, 1, kFrames);
 
-    DSPSplitComplex split{packedReal, packedImag};
-    vDSP_ctoz(reinterpret_cast<const DSPComplex *>(input), 2, &split, 1,
-              kHalfFrames);
     FFTSetup setup = vDSP_create_fftsetup(kLog2Frames, kFFTRadix2);
     assert(setup);
-    vDSP_fft_zrip(setup, &split, 1, kLog2Frames, FFT_FORWARD);
-
-    power[0] = split.realp[0] * split.realp[0];
-    power[kHalfFrames] = split.imagp[0] * split.imagp[0];
-    DSPSplitComplex interior{split.realp + 1, split.imagp + 1};
-    vDSP_zvmags(&interior, 1, power + 1, 1, kHalfFrames - 1);
 
     float windowPower = 0;
     vDSP_measqv(window, 1, &windowPower, kFrames);
-    float normalization =
-        0.5f / (kFrames * kFrames * windowPower);
-    vDSP_vsmul(power, 1, &normalization, power, 1, kHalfFrames + 1);
-    power[0] *= 0.5f;
-    power[kHalfFrames] *= 0.5f;
+    MSHFFeatureDSP::ComputeNormalizedPower(
+        input, kFrames, kLog2Frames, setup, windowPower, packedReal,
+        packedImag, power);
 
     float totalPower = 0;
     vDSP_sve(power, 1, &totalPower, kHalfFrames + 1);
@@ -97,6 +87,22 @@ int main(void) {
     for (float value : invalidWaveform) {
         assert(value == 0.0f);
     }
+
+    const double deltaSeconds = 1.0 / 60.0;
+    const MSHFFeatureDSP::SmoothingCoefficients coefficients =
+        MSHFFeatureDSP::MakeSmoothingCoefficients(deltaSeconds);
+    const float expectedAttack =
+        0.25f + (1.0f - expf(-(float)deltaSeconds / 0.035f)) * 0.75f;
+    const float expectedRelease =
+        0.75f + (1.0f - expf(-(float)deltaSeconds / 0.180f)) * -0.5f;
+    assert(fabsf(MSHFFeatureDSP::Smooth(0.25f, 1.0f, coefficients) -
+                 expectedAttack) < 0.000001f);
+    assert(fabsf(MSHFFeatureDSP::Smooth(0.75f, 0.25f, coefficients) -
+                 expectedRelease) < 0.000001f);
+
+    assert(!MSHFFeatureDSP::SpectrumMaskChanged(1, 1, 2));
+    assert(MSHFFeatureDSP::SpectrumMaskChanged(1, 3, 2));
+    assert(MSHFFeatureDSP::SpectrumMaskChanged(3, 1, 2));
 
     vDSP_destroy_fftsetup(setup);
     puts("Accelerate DSP tests passed");

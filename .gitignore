@@ -1,2 +1,8 @@
 .theos/
 .DS_Store
+/Tests/ProtocolTests
+/Tests/DSPTests
+/Tests/PacingTests
+/Tests/SourceTokenTests
+/Tests/ActivityGateTests
+/Tests/DeviceProbe

@@ -1,6 +1,7 @@
 #include "ServerInternal.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -9,7 +10,17 @@ namespace MSHFServer {
 
 FeatureServerState gServer{};
 
+uint32_t ClientCountOnControlQueue() {
+    uint32_t count = 0;
+    for (const Client &client : gServer.clients) {
+        count += client.used ? 1u : 0u;
+    }
+    return count;
+}
+
 namespace {
+
+void ExpireClients(uint64_t now);
 
 bool SameEndpoint(const sockaddr_in &left, const sockaddr_in &right) {
     return left.sin_family == right.sin_family &&
@@ -18,7 +29,7 @@ bool SameEndpoint(const sockaddr_in &left, const sockaddr_in &right) {
 }
 
 Client *FindClient(uint64_t sessionID, const sockaddr_in &address) {
-    for (Client &client : gClients) {
+    for (Client &client : gServer.clients) {
         if (client.used && client.sessionID == sessionID &&
             SameEndpoint(client.address, address)) {
             return &client;
@@ -28,7 +39,7 @@ Client *FindClient(uint64_t sessionID, const sockaddr_in &address) {
 }
 
 Client *FindClientBySessionID(uint64_t sessionID) {
-    for (Client &client : gClients) {
+    for (Client &client : gServer.clients) {
         if (client.used && client.sessionID == sessionID) {
             return &client;
         }
@@ -39,34 +50,40 @@ Client *FindClientBySessionID(uint64_t sessionID) {
 void RecomputeClientConfiguration() {
     uint32_t mask = 0;
     uint16_t rate = 5;
-    for (const Client &client : gClients) {
+    for (const Client &client : gServer.clients) {
         if (client.used) {
             mask |= client.featureMask;
             rate = std::max(rate, client.featureRate);
         }
     }
-    gRequestedFeatureMask = mask;
-    uint16_t previousDrainRate = gDrainRate;
-    uint16_t previousProductionRate = gProductionRate;
-    gProductionRate = std::min<uint16_t>(std::max<uint16_t>(rate, 5), 60);
-    gDrainRate = std::min<uint16_t>(
+    const uint32_t previousMask = gServer.requestedFeatureMask;
+    gServer.requestedFeatureMask = mask;
+    if (MSHFFeatureDSP::SpectrumMaskChanged(
+            previousMask, mask, MSHFFeatureMaskSpectrum)) {
+        ResetSpectrumSmoothing();
+    }
+    uint16_t previousDrainRate = gServer.drainRate;
+    uint16_t previousProductionRate = gServer.productionRate;
+    gServer.productionRate = std::min<uint16_t>(std::max<uint16_t>(rate, 5), 60);
+    gServer.drainRate = std::min<uint16_t>(
         std::max<uint16_t>(rate, kMinimumAnalysisRate), 60);
-    if (gDrainRate != previousDrainRate ||
-        gProductionRate != previousProductionRate) {
-        MSHFResetFeaturePacer(&gProductionPacer);
-        for (Client &client : gClients) {
+    if (gServer.drainRate != previousDrainRate ||
+        gServer.productionRate != previousProductionRate) {
+        MSHFResetFeaturePacer(&gServer.productionPacer);
+        for (Client &client : gServer.clients) {
             if (client.used) {
                 MSHFResetFeaturePacer(&client.featurePacer);
             }
         }
     }
 
-    if (gClientCount == 0) {
-        dispatch_source_set_timer(gAnalysisTimer, DISPATCH_TIME_FOREVER,
+    if (ClientCountOnControlQueue() == 0) {
+        MSHFResetSilencePacer(&gServer.silencePacer);
+        dispatch_source_set_timer(gServer.analysisTimer, DISPATCH_TIME_FOREVER,
                                   DISPATCH_TIME_FOREVER, 0);
     } else {
-        uint64_t interval = NSEC_PER_SEC / gDrainRate;
-        dispatch_source_set_timer(gAnalysisTimer,
+        uint64_t interval = NSEC_PER_SEC / gServer.drainRate;
+        dispatch_source_set_timer(gServer.analysisTimer,
                                   dispatch_time(DISPATCH_TIME_NOW, interval),
                                   interval, std::min<uint64_t>(interval / 10,
                                                                2 * NSEC_PER_MSEC));
@@ -107,11 +124,11 @@ bool SendPacket(const sockaddr_in &address, uint64_t sessionID, uint16_t type,
                 const uint8_t *payload, uint16_t payloadLength) {
     uint8_t packet[MSHF_PROTOCOL_MAX_PACKET_SIZE];
     MSHFEncodeHeader(packet, type, payloadLength, sessionID,
-                     gServerInstanceID, ++gServerDatagramSequence);
+                     gRuntime.serverInstanceID, ++gServer.datagramSequence);
     if (payloadLength) {
         memcpy(packet + MSHF_PROTOCOL_HEADER_SIZE, payload, payloadLength);
     }
-    ssize_t sent = sendto(gSocket, packet,
+    ssize_t sent = sendto(gServer.socketDescriptor, packet,
                           MSHF_PROTOCOL_HEADER_SIZE + payloadLength, 0,
                           reinterpret_cast<const sockaddr *>(&address),
                           sizeof(address));
@@ -130,29 +147,30 @@ void StartCaptureForSubscribers() {
     }
 
     CaptureSource *active = ActiveSourceOnControlQueue();
-    if (!gTransitionScheduled && SourceMatchesDescription(active, description)) {
-        gCaptureFaults.fetch_or(CaptureFaultWarmResume,
+    if (!gCapture.transitionScheduled && SourceMatchesDescription(active, description)) {
+        gCapture.captureFaults.fetch_or(CaptureFaultWarmResume,
                                 std::memory_order_release);
-        gCaptureEnabled.store(true, std::memory_order_release);
+        gCapture.captureEnabled.store(true, std::memory_order_release);
         return;
     }
     BeginTransition(&description);
 }
 
 void ScheduleIdleExpiry(uint16_t graceSeconds) {
-    uint64_t generation = ++gIdleGeneration;
-    gCaptureEnabled.store(false, std::memory_order_release);
-    gActivityAccumulator.Reset();
-    gActivityGate.ResetInactive();
-    gLastAudioNs = 0;
+    uint64_t generation = ++gServer.idleGeneration;
+    gCapture.captureEnabled.store(false, std::memory_order_release);
+    gAnalyzer.activityAccumulator.Reset();
+    gAnalyzer.activityGate.ResetInactive();
+    gAnalyzer.lastAudioNs = 0;
     if (graceSeconds == 0) {
         BeginTransition(nullptr);
         return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)graceSeconds * NSEC_PER_SEC),
-                   gControlQueue, ^{
-                     if (gClientCount == 0 && gIdleGeneration == generation) {
+                   gRuntime.controlQueue, ^{
+                     if (ClientCountOnControlQueue() == 0 &&
+                         gServer.idleGeneration == generation) {
                          BeginTransition(nullptr);
                      }
                    });
@@ -163,16 +181,13 @@ void RemoveClient(Client *client) {
         return;
     }
     uint16_t grace = 0;
-    for (const Client &activeClient : gClients) {
+    for (const Client &activeClient : gServer.clients) {
         if (activeClient.used) {
             grace = std::max(grace, activeClient.graceSeconds);
         }
     }
     client->used = false;
-    if (gClientCount) {
-        --gClientCount;
-    }
-    if (gClientCount == 0) {
+    if (ClientCountOnControlQueue() == 0) {
         ScheduleIdleExpiry(grace);
     }
     RecomputeClientConfiguration();
@@ -180,10 +195,6 @@ void RemoveClient(Client *client) {
 
 void HandleSubscribe(const sockaddr_in &address,
                      const MSHFPacketHeader &header, const uint8_t *payload) {
-    if (header.payloadLength != MSHF_PROTOCOL_SUBSCRIBE_PAYLOAD_SIZE ||
-        header.clientSessionID == 0) {
-        return;
-    }
     const uint8_t *cursor = payload;
     uint32_t mask = MSHFReadU32(cursor);
     cursor += sizeof(uint32_t);
@@ -195,27 +206,30 @@ void HandleSubscribe(const sockaddr_in &address,
         return;
     }
 
+    const uint64_t now = MonotonicNanoseconds();
+    // Reclaim expired fixed-capacity slots before reporting saturation.
+    ExpireClients(now);
     Client *client = FindClientBySessionID(header.clientSessionID);
     if (client && header.sequence <= client->lastRequestSequence) {
         return;
     }
-    bool firstSubscriber = gClientCount == 0;
+    bool firstSubscriber = ClientCountOnControlQueue() == 0;
     bool newClient = false;
     if (!client) {
-        for (Client &slot : gClients) {
+        for (Client &slot : gServer.clients) {
             if (!slot.used) {
                 client = &slot;
                 memset(client, 0, sizeof(*client));
                 client->used = true;
                 client->address = address;
                 client->sessionID = header.clientSessionID;
-                ++gClientCount;
                 newClient = true;
                 break;
             }
         }
     }
     if (!client) {
+        ++gServer.clientSaturationCount;
         return;
     }
 
@@ -225,14 +239,15 @@ void HandleSubscribe(const sockaddr_in &address,
     client->featureMask = mask;
     client->featureRate = rate;
     client->graceSeconds = grace;
-    client->lastSeenNs = MonotonicNanoseconds();
+    client->lastSeenNs = now;
     client->lastRequestSequence = header.sequence;
     if (resetPacing) {
         MSHFResetFeaturePacer(&client->featurePacer);
     }
-    ++gIdleGeneration;
+    ++gServer.idleGeneration;
     if (firstSubscriber) {
-        MSHFResetFeaturePacer(&gProductionPacer);
+        MSHFResetFeaturePacer(&gServer.productionPacer);
+        MSHFResetSilencePacer(&gServer.silencePacer);
     }
     RecomputeClientConfiguration();
     if (firstSubscriber) {
@@ -251,39 +266,46 @@ void HandleDatagram(const uint8_t *packet, size_t length,
     if (!MSHFDecodeHeader(packet, length, &header)) {
         return;
     }
+    const MSHFRequestPolicy::Action action =
+        MSHFRequestPolicy::Classify(header, gRuntime.serverInstanceID);
+    if (action == MSHFRequestPolicy::Action::Reject) {
+        return;
+    }
     const uint8_t *payload = packet + MSHF_PROTOCOL_HEADER_SIZE;
-    if (header.type == MSHFMessageTypeSubscribe) {
+    if (action == MSHFRequestPolicy::Action::Subscribe) {
         HandleSubscribe(address, header, payload);
         return;
     }
 
     Client *client = FindClient(header.clientSessionID, address);
     if (!client ||
-        (header.serverInstanceID != 0 &&
-         header.serverInstanceID != gServerInstanceID) ||
         header.sequence <= client->lastRequestSequence) {
         return;
     }
-    client->lastRequestSequence = header.sequence;
-    client->lastSeenNs = MonotonicNanoseconds();
-
-    if (header.type == MSHFMessageTypeUnsubscribe &&
-        header.payloadLength == 0) {
-        RemoveClient(client);
-    }
+    RemoveClient(client);
 }
 
 void ReadSocket() {
-    for (uint32_t count = 0; count < kMaximumDatagramsPerRead; ++count) {
+    uint32_t count = 0;
+    while (count < kMaximumDatagramsPerRead) {
         uint8_t packet[MSHF_PROTOCOL_MAX_PACKET_SIZE];
         sockaddr_in address{};
         socklen_t addressLength = sizeof(address);
-        ssize_t received = recvfrom(gSocket, packet, sizeof(packet), 0,
+        ssize_t received = recvfrom(gServer.socketDescriptor, packet, sizeof(packet), 0,
                                     reinterpret_cast<sockaddr *>(&address),
                                     &addressLength);
         if (received < 0) {
-            break;
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return;
+            }
+            gServer.lastSocketError = errno;
+            ++gServer.socketReadErrorCount;
+            return;
         }
+        ++count;
         if (received == 0 || addressLength != sizeof(address)) {
             continue;
         }
@@ -294,46 +316,46 @@ void ReadSocket() {
 void ExpireClients(uint64_t now) {
     uint16_t maximumGrace = 0;
     bool removed = false;
-    for (Client &client : gClients) {
+    for (Client &client : gServer.clients) {
         if (client.used && now - client.lastSeenNs > kClientTimeoutNs) {
             maximumGrace = std::max(maximumGrace, client.graceSeconds);
             client.used = false;
-            if (gClientCount) {
-                --gClientCount;
-            }
             removed = true;
         }
     }
     if (removed) {
-        if (gClientCount == 0) {
+        if (ClientCountOnControlQueue() == 0) {
             ScheduleIdleExpiry(maximumGrace);
         }
         RecomputeClientConfiguration();
     }
 }
 
-void SendFeatureFrames(const FeatureFrame &frame) {
+void SendFeatureFrames(const FeatureFrame &frame, bool bypassRatePacing) {
     uint8_t waveformPayload[MSHF_PROTOCOL_MAX_PACKET_SIZE -
                             MSHF_PROTOCOL_HEADER_SIZE];
     uint8_t spectrumPayload[MSHF_PROTOCOL_MAX_PACKET_SIZE -
                             MSHF_PROTOCOL_HEADER_SIZE];
     uint8_t combinedPayload[MSHF_PROTOCOL_MAX_PACKET_SIZE -
                             MSHF_PROTOCOL_HEADER_SIZE];
-    if (gRequestedFeatureMask & MSHFFeatureMaskWaveform) {
+    if (gServer.requestedFeatureMask & MSHFFeatureMaskWaveform) {
         EncodeFeaturePayload(waveformPayload, MSHFFeatureMaskWaveform, frame);
     }
-    if (gRequestedFeatureMask & MSHFFeatureMaskSpectrum) {
+    if (gServer.requestedFeatureMask & MSHFFeatureMaskSpectrum) {
         EncodeFeaturePayload(spectrumPayload, MSHFFeatureMaskSpectrum, frame);
     }
-    if (gRequestedFeatureMask == MSHFFeatureMaskAll) {
+    if (gServer.requestedFeatureMask == MSHFFeatureMaskAll) {
         EncodeFeaturePayload(combinedPayload, MSHFFeatureMaskAll, frame);
     }
 
-    for (Client &client : gClients) {
-        if (!client.used ||
+    for (Client &client : gServer.clients) {
+        if (!client.used) {
+            continue;
+        }
+        if (!bypassRatePacing &&
             !MSHFFeaturePacerShouldDeliver(&client.featurePacer,
                                            client.featureRate,
-                                           gProductionRate)) {
+                                           gServer.productionRate)) {
             continue;
         }
         const uint8_t *payload = combinedPayload;
@@ -350,41 +372,58 @@ void SendFeatureFrames(const FeatureFrame &frame) {
 void AnalysisTick() {
     uint64_t now = MonotonicNanoseconds();
     ExpireClients(now);
-    if (gClientCount == 0) {
+    if (ClientCountOnControlQueue() == 0) {
         return;
     }
-    if (gRefreshRequested.exchange(false, std::memory_order_acq_rel)) {
+    if (gCapture.refreshRequested.exchange(false, std::memory_order_acq_rel)) {
         RefreshActiveSource();
     }
     DrainAudioRing(now);
-    if (MSHFFeaturePacerShouldDeliver(&gProductionPacer, gProductionRate,
-                                      gDrainRate)) {
+    if (MSHFFeaturePacerShouldDeliver(&gServer.productionPacer, gServer.productionRate,
+                                      gServer.drainRate)) {
         FeatureFrame frame{};
         if (ProduceFeatureFrame(now, &frame)) {
-            SendFeatureFrames(frame);
+            const bool silence =
+                (frame.status & MSHFFeatureStatusSilence) != 0;
+            const MSHFSilencePacerDecision decision =
+                MSHFSilencePacerShouldDeliver(
+                    &gServer.silencePacer, silence, now,
+                    kSilenceHeartbeatNs);
+            if (decision != MSHFSilencePacerSuppress) {
+                const bool transition =
+                    decision == MSHFSilencePacerDeliverTransition;
+                if (transition) {
+                    for (Client &client : gServer.clients) {
+                        if (client.used) {
+                            MSHFResetFeaturePacer(&client.featurePacer);
+                        }
+                    }
+                }
+                SendFeatureFrames(frame, silence);
+            }
         }
     }
 }
 
 bool ConfigureSocket() {
-    gSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (gSocket < 0) {
+    gServer.socketDescriptor = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (gServer.socketDescriptor < 0) {
         return false;
     }
-    int flags = fcntl(gSocket, F_GETFL, 0);
-    if (flags < 0 || fcntl(gSocket, F_SETFL, flags | O_NONBLOCK) < 0) {
-        close(gSocket);
-        gSocket = -1;
+    int flags = fcntl(gServer.socketDescriptor, F_GETFL, 0);
+    if (flags < 0 || fcntl(gServer.socketDescriptor, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(gServer.socketDescriptor);
+        gServer.socketDescriptor = -1;
         return false;
     }
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = htons(MSHF_PROTOCOL_PORT);
-    if (bind(gSocket, reinterpret_cast<const sockaddr *>(&address),
+    if (bind(gServer.socketDescriptor, reinterpret_cast<const sockaddr *>(&address),
              sizeof(address)) < 0) {
-        close(gSocket);
-        gSocket = -1;
+        close(gServer.socketDescriptor);
+        gServer.socketDescriptor = -1;
         return false;
     }
     return true;
@@ -393,70 +432,70 @@ bool ConfigureSocket() {
 } // namespace
 
 bool ConfigureInfrastructure() {
-    if (!gControlQueue || !ConfigureDSP()) {
+    if (!gRuntime.controlQueue || !ConfigureDSP()) {
         return false;
     }
 
     __block bool configured = false;
-    dispatch_sync(gControlQueue, ^{
+    dispatch_sync(gRuntime.controlQueue, ^{
       if (!ConfigureSocket()) {
           return;
       }
 
-      int capturedSocket = gSocket;
+      int capturedSocket = gServer.socketDescriptor;
       dispatch_source_t socketSource = dispatch_source_create(
-          DISPATCH_SOURCE_TYPE_READ, capturedSocket, 0, gControlQueue);
+          DISPATCH_SOURCE_TYPE_READ, capturedSocket, 0, gRuntime.controlQueue);
       if (!socketSource) {
           close(capturedSocket);
-          gSocket = -1;
+          gServer.socketDescriptor = -1;
           return;
       }
 
       dispatch_source_t analysisTimer = dispatch_source_create(
-          DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gControlQueue);
+          DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gRuntime.controlQueue);
       if (!analysisTimer) {
           dispatch_source_set_cancel_handler(socketSource, ^{
             close(capturedSocket);
           });
           dispatch_source_cancel(socketSource);
           dispatch_activate(socketSource);
-          gSocket = -1;
+          gServer.socketDescriptor = -1;
           return;
       }
 
-      gSocketSource = socketSource;
-      gAnalysisTimer = analysisTimer;
-      dispatch_source_set_event_handler(gSocketSource, ^{
+      gServer.socketSource = socketSource;
+      gServer.analysisTimer = analysisTimer;
+      dispatch_source_set_event_handler(gServer.socketSource, ^{
         ReadSocket();
       });
-      dispatch_source_set_cancel_handler(gSocketSource, ^{
+      dispatch_source_set_cancel_handler(gServer.socketSource, ^{
         close(capturedSocket);
-        if (gSocket == capturedSocket) {
-            gSocket = -1;
+        if (gServer.socketDescriptor == capturedSocket) {
+            gServer.socketDescriptor = -1;
         }
       });
-      dispatch_source_set_event_handler(gAnalysisTimer, ^{
+      dispatch_source_set_event_handler(gServer.analysisTimer, ^{
         AnalysisTick();
       });
-      dispatch_source_set_cancel_handler(gAnalysisTimer, ^{
+      dispatch_source_set_cancel_handler(gServer.analysisTimer, ^{
         // The handler runs on the control queue after any in-flight analysis
         // event, so the FFT setup cannot be destroyed while vDSP is using it.
-        if (gFFTSetup) {
-            vDSP_destroy_fftsetup(gFFTSetup);
-            gFFTSetup = nullptr;
+        if (gAnalyzer.fftSetup) {
+            vDSP_destroy_fftsetup(gAnalyzer.fftSetup);
+            gAnalyzer.fftSetup = nullptr;
         }
       });
-      dispatch_source_set_timer(gAnalysisTimer, DISPATCH_TIME_FOREVER,
+      dispatch_source_set_timer(gServer.analysisTimer, DISPATCH_TIME_FOREVER,
                                 DISPATCH_TIME_FOREVER, 0);
-      dispatch_activate(gSocketSource);
-      dispatch_activate(gAnalysisTimer);
+      dispatch_activate(gServer.socketSource);
+      dispatch_activate(gServer.analysisTimer);
       configured = true;
     });
 
     if (!configured) {
-        if (gFFTSetup) {
-            vDSP_destroy_fftsetup(gFFTSetup);
-            gFFTSetup = nullptr;
+        if (gAnalyzer.fftSetup) {
+            vDSP_destroy_fftsetup(gAnalyzer.fftSetup);
+            gAnalyzer.fftSetup = nullptr;
         }
         return false;
     }

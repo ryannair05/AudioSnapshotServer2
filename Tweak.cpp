@@ -32,12 +32,12 @@ OSStatus HookedAudioUnitRender(AudioUnit unit,
                                UInt32 frames, AudioBufferList *buffers) {
     OSStatus status = gOriginalAudioUnitRender(unit, actionFlags, timestamp, bus,
                                                frames, buffers);
-    if (status != noErr || !gCaptureEnabled.load(std::memory_order_acquire)) {
+    if (status != noErr || !gCapture.captureEnabled.load(std::memory_order_acquire)) {
         return status;
     }
 
     uint64_t activeToken =
-        gActiveSourceToken.load(std::memory_order_acquire);
+        gCapture.activeSourceToken.load(std::memory_order_acquire);
     uint64_t sourceGeneration = 0;
     CaptureSource *source = SourceForToken(activeToken, &sourceGeneration);
     if (!source) {
@@ -46,10 +46,10 @@ OSStatus HookedAudioUnitRender(AudioUnit unit,
     if (!GateEnter(source)) {
         return status;
     }
-    if (gActiveSourceToken.load(std::memory_order_acquire) != activeToken ||
+    if (gCapture.activeSourceToken.load(std::memory_order_acquire) != activeToken ||
         source->sourceGeneration.load(std::memory_order_acquire) !=
             sourceGeneration ||
-        !gCaptureEnabled.load(std::memory_order_acquire)) {
+        !gCapture.captureEnabled.load(std::memory_order_acquire)) {
         GateExit(source);
         return status;
     }
@@ -57,8 +57,8 @@ OSStatus HookedAudioUnitRender(AudioUnit unit,
         GateExit(source);
         return status;
     }
-    if (gWriterBusy.test_and_set(std::memory_order_acquire)) {
-        gCaptureFaults.fetch_or(CaptureFaultWriterBusy,
+    if (gCapture.writerBusy.test_and_set(std::memory_order_acquire)) {
+        gCapture.captureFaults.fetch_or(CaptureFaultWriterBusy,
                                 std::memory_order_release);
         GateExit(source);
         return status;
@@ -66,7 +66,7 @@ OSStatus HookedAudioUnitRender(AudioUnit unit,
 
     AudioUnitRenderActionFlags flags = actionFlags ? *actionFlags : 0;
     CaptureRenderedAudio(source, flags, frames, buffers);
-    gWriterBusy.clear(std::memory_order_release);
+    gCapture.writerBusy.clear(std::memory_order_release);
     GateExit(source);
     return status;
 }
@@ -99,7 +99,15 @@ OSStatus HookedAudioUnitUninitialize(AudioUnit unit) {
         RunControlSync(^{
           rollback = DeactivateCandidate(unit);
         });
-        WaitForSourceDrain(rollback.drainHandle);
+        if (!WaitForSourceDrain(rollback.drainHandle)) {
+            // A wedged render callback owns the source storage. Keep the slot
+            // quarantined and refuse destructive AudioUnit lifecycle work;
+            // a later caller may retry after the gate count reaches zero.
+            RunControlSync(^{
+              RestoreCandidateWithoutPublication(rollback);
+            });
+            return kAudioUnitErr_CannotDoInCurrentContext;
+        }
     }
     OSStatus status = gOriginalAudioUnitUninitialize(unit);
     if (rollback.candidate) {
@@ -121,7 +129,12 @@ OSStatus HookedAudioComponentInstanceDispose(AudioComponentInstance instance) {
         RunControlSync(^{
           rollback = DeactivateCandidate(unit);
         });
-        WaitForSourceDrain(rollback.drainHandle);
+        if (!WaitForSourceDrain(rollback.drainHandle)) {
+            RunControlSync(^{
+              RestoreCandidateWithoutPublication(rollback);
+            });
+            return kAudioUnitErr_CannotDoInCurrentContext;
+        }
     }
     OSStatus status = gOriginalAudioComponentInstanceDispose(instance);
     if (rollback.candidate) {
@@ -154,7 +167,7 @@ OSStatus HookedAudioUnitSetProperty(AudioUnit unit, AudioUnitPropertyID property
                                                     element, data, dataSize);
     if (status == noErr && unit &&
         PropertyAffectsCapturedFormat(property, scope, element)) {
-        dispatch_async(gControlQueue, ^{
+        dispatch_async(gRuntime.controlQueue, ^{
           RequestRefreshForPropertyChange(unit);
         });
     }
@@ -185,46 +198,46 @@ void InstallHooks() {
 
 uint64_t MonotonicNanoseconds() {
     uint64_t ticks = mach_continuous_time();
-    __uint128_t scaled = (__uint128_t)ticks * gTimebase.numer;
-    return (uint64_t)(scaled / gTimebase.denom);
+    __uint128_t scaled = (__uint128_t)ticks * gRuntime.timebase.numer;
+    return (uint64_t)(scaled / gRuntime.timebase.denom);
 }
 
 bool IsControlQueue() {
-    return dispatch_get_specific(gControlQueueKey) == gControlQueueKey;
+    return dispatch_get_specific(gRuntime.controlQueueKey) == gRuntime.controlQueueKey;
 }
 
 void RunControlSync(dispatch_block_t block) {
     if (IsControlQueue()) {
         block();
     } else {
-        dispatch_sync(gControlQueue, block);
+        dispatch_sync(gRuntime.controlQueue, block);
     }
 }
 
 __attribute__((constructor)) static void AudioSnapshotServerInitialize() {
-    if (mach_timebase_info(&gTimebase) != KERN_SUCCESS ||
-        gTimebase.denom == 0) {
+    if (mach_timebase_info(&gRuntime.timebase) != KERN_SUCCESS ||
+        gRuntime.timebase.denom == 0) {
         return;
     }
-    arc4random_buf(&gServerInstanceID, sizeof(gServerInstanceID));
-    if (gServerInstanceID == 0) {
-        gServerInstanceID = 1;
+    arc4random_buf(&gRuntime.serverInstanceID, sizeof(gRuntime.serverInstanceID));
+    if (gRuntime.serverInstanceID == 0) {
+        gRuntime.serverInstanceID = 1;
     }
 
-    gControlQueue = dispatch_queue_create(
+    gRuntime.controlQueue = dispatch_queue_create(
         "com.ryannair05.audiosnapshotserver2.control", DISPATCH_QUEUE_SERIAL);
-    if (!gControlQueue) {
+    if (!gRuntime.controlQueue) {
         return;
     }
-    gControlQueueKey = kControlQueueIdentity;
-    dispatch_queue_set_specific(gControlQueue, gControlQueueKey,
-                                gControlQueueKey, nullptr);
+    gRuntime.controlQueueKey = kControlQueueIdentity;
+    dispatch_queue_set_specific(gRuntime.controlQueue, gRuntime.controlQueueKey,
+                                gRuntime.controlQueueKey, nullptr);
     if (!ConfigureInfrastructure()) {
 #if !OS_OBJECT_USE_OBJC
-        dispatch_release(gControlQueue);
+        dispatch_release(gRuntime.controlQueue);
 #endif
-        gControlQueue = nullptr;
-        gControlQueueKey = nullptr;
+        gRuntime.controlQueue = nullptr;
+        gRuntime.controlQueueKey = nullptr;
         return;
     }
 
@@ -232,24 +245,24 @@ __attribute__((constructor)) static void AudioSnapshotServerInitialize() {
 }
 
 __attribute__((destructor)) static void AudioSnapshotServerDeinitialize() {
-    gCaptureEnabled.store(false, std::memory_order_release);
+    gCapture.captureEnabled.store(false, std::memory_order_release);
     uint64_t activeToken =
-        gActiveSourceToken.exchange(0, std::memory_order_acq_rel);
+        gCapture.activeSourceToken.exchange(0, std::memory_order_acq_rel);
     CaptureSource *source = SourceForToken(activeToken);
     CloseGate(source);
-    if (gAnalysisTimer) {
-        dispatch_source_cancel(gAnalysisTimer);
-    } else if (gFFTSetup) {
+    if (gServer.analysisTimer) {
+        dispatch_source_cancel(gServer.analysisTimer);
+    } else if (gAnalyzer.fftSetup) {
         // A configured timer owns normal FFT teardown through its cancel
         // handler. This fallback is only for partial startup.
-        vDSP_destroy_fftsetup(gFFTSetup);
-        gFFTSetup = nullptr;
+        vDSP_destroy_fftsetup(gAnalyzer.fftSetup);
+        gAnalyzer.fftSetup = nullptr;
     }
-    if (gSocketSource) {
-        dispatch_source_cancel(gSocketSource);
-    } else if (gSocket >= 0) {
-        close(gSocket);
-        gSocket = -1;
+    if (gServer.socketSource) {
+        dispatch_source_cancel(gServer.socketSource);
+    } else if (gServer.socketDescriptor >= 0) {
+        close(gServer.socketDescriptor);
+        gServer.socketDescriptor = -1;
     }
 }
 

@@ -31,6 +31,27 @@ int main(void) {
     MSHFFeaturePacer pacer{};
     MSHFResetFeaturePacer(&pacer);
     assert(MSHFFeaturePacerShouldDeliver(&pacer, 24, 60));
+
+    constexpr uint64_t heartbeat = UINT64_C(2000000000);
+    MSHFSilencePacer silencePacer{};
+    MSHFResetSilencePacer(&silencePacer);
+    assert(MSHFSilencePacerShouldDeliver(&silencePacer, false, 1,
+                                         heartbeat) ==
+           MSHFSilencePacerDeliver);
+    assert(MSHFSilencePacerShouldDeliver(&silencePacer, true, 2,
+                                         heartbeat) ==
+           MSHFSilencePacerDeliverTransition);
+    for (uint64_t now = 3; now < heartbeat + 2; now += 10000000) {
+        assert(MSHFSilencePacerShouldDeliver(&silencePacer, true, now,
+                                             heartbeat) ==
+               MSHFSilencePacerSuppress);
+    }
+    assert(MSHFSilencePacerShouldDeliver(&silencePacer, true, heartbeat + 2,
+                                         heartbeat) ==
+           MSHFSilencePacerDeliver);
+    assert(MSHFSilencePacerShouldDeliver(&silencePacer, false, heartbeat + 3,
+                                         heartbeat) ==
+           MSHFSilencePacerDeliverTransition);
     assert(!MSHFFeaturePacerShouldDeliver(&pacer, 24, 60));
     MSHFResetFeaturePacer(&pacer);
     assert(MSHFFeaturePacerShouldDeliver(&pacer, 24, 60));

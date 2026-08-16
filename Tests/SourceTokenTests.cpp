@@ -1,4 +1,5 @@
 #include "../ActiveSourceToken.h"
+#include "../LifecyclePolicy.h"
 
 #include <assert.h>
 #include <stdint.h>
@@ -25,6 +26,22 @@ int main(void) {
     assert(!MSHFActiveSourceToken::Decode(
         MSHFActiveSourceToken::Encode(2, 1), 2, &slot, &generation));
     assert(MSHFActiveSourceToken::Encode(0, 0) == 0);
+
+    MSHFLifecyclePolicy::Backoff backoff{};
+    uint64_t previousDelay = 0;
+    for (unsigned attempt = 0; attempt < 32; ++attempt) {
+        uint64_t delay = MSHFLifecyclePolicy::NextDelay(&backoff);
+        assert(delay >= previousDelay);
+        assert(delay <= MSHFLifecyclePolicy::kMaximumBackoffNs);
+        previousDelay = delay;
+    }
+    assert(previousDelay == MSHFLifecyclePolicy::kMaximumBackoffNs);
+    assert(!MSHFLifecyclePolicy::ShouldQuarantine(
+        MSHFLifecyclePolicy::kDrainTimeoutNs - 1));
+    assert(MSHFLifecyclePolicy::ShouldQuarantine(
+        MSHFLifecyclePolicy::kDrainTimeoutNs));
+    assert(MSHFLifecyclePolicy::kQuarantinePollNs >
+           MSHFLifecyclePolicy::kMaximumBackoffNs);
 
     puts("Active source token tests passed");
     return 0;

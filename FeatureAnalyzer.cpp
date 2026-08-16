@@ -1,59 +1,60 @@
 #include "ServerInternal.h"
 
+#include <cassert>
+
 namespace MSHFServer {
 
 FeatureAnalyzerState gAnalyzer{};
 
 void ResetDSPState(bool preserveQualifiedActivity) {
-    bool keepActivity = preserveQualifiedActivity && gActivityGate.active();
-    uint64_t lastFreshAudioNs = keepActivity ? gLastAudioNs : 0;
-    gRollingWrite = 0;
-    gRollingCount = 0;
-    gLastAudioNs = lastFreshAudioNs;
-    gActivityAccumulator.Reset();
+    bool keepActivity = preserveQualifiedActivity && gAnalyzer.activityGate.active();
+    uint64_t lastFreshAudioNs = keepActivity ? gAnalyzer.lastAudioNs : 0;
+    gAnalyzer.rollingWrite = 0;
+    gAnalyzer.rollingCount = 0;
+    gAnalyzer.lastAudioNs = lastFreshAudioNs;
+    gAnalyzer.activityAccumulator.Reset();
     if (keepActivity) {
         // A compatible AudioUnit can be torn down and replaced while seeking
         // or handing off tracks. Preserve only the qualified activity latch;
         // PCM, rolling analysis, smoothing, and incomplete qualification
         // evidence still reset at the stream-epoch boundary.
-        gActivityGate.BreakContinuity();
+        gAnalyzer.activityGate.BreakContinuity();
     } else {
-        gActivityGate.ResetInactive();
+        gAnalyzer.activityGate.ResetInactive();
     }
-    gDSPDiscontinuity = true;
-    gNonFiniteInputPending = false;
-    gLastAnalysisNs = 0;
-    gSmoothedRMS = 0;
-    gSmoothedPeak = 0;
-    memset(gRollingSamples, 0, sizeof(gRollingSamples));
-    memset(gSmoothedSpectrum, 0, sizeof(gSmoothedSpectrum));
+    gAnalyzer.dspDiscontinuity = true;
+    gAnalyzer.nonFiniteInputPending = false;
+    gAnalyzer.lastAnalysisNs = 0;
+    gAnalyzer.smoothedRMS = 0;
+    gAnalyzer.smoothedPeak = 0;
+    memset(gAnalyzer.rollingSamples, 0, sizeof(gAnalyzer.rollingSamples));
+    memset(gAnalyzer.smoothedSpectrum, 0, sizeof(gAnalyzer.smoothedSpectrum));
+}
+
+void ResetSpectrumSmoothing() {
+    memset(gAnalyzer.smoothedSpectrum, 0,
+           sizeof(gAnalyzer.smoothedSpectrum));
+    gAnalyzer.dspDiscontinuity = true;
 }
 
 float AppendRollingSample(float sample) {
     if (!std::isfinite(sample)) {
         sample = 0;
-        gDSPDiscontinuity = true;
-        gNonFiniteInputPending = true;
+        gAnalyzer.dspDiscontinuity = true;
+        gAnalyzer.nonFiniteInputPending = true;
     }
-    gRollingSamples[gRollingWrite] = sample;
-    gRollingWrite = (gRollingWrite + 1) % kAnalysisFrames;
-    gRollingCount = std::min(gRollingCount + 1, kAnalysisFrames);
+    gAnalyzer.rollingSamples[gAnalyzer.rollingWrite] = sample;
+    gAnalyzer.rollingWrite = (gAnalyzer.rollingWrite + 1) % kAnalysisFrames;
+    gAnalyzer.rollingCount = std::min(gAnalyzer.rollingCount + 1, kAnalysisFrames);
     return sample;
 }
 
 namespace {
 
-float Smooth(float current, float target, double deltaSeconds) {
-    float timeConstant = target > current ? 0.035f : 0.180f;
-    float coefficient =
-        1.0f - expf(-(float)deltaSeconds / timeConstant);
-    return current + coefficient * (target - current);
-}
-
 void BuildBandWeights(float sampleRate) {
-    memset(gBandWeights, 0, sizeof(gBandWeights));
-    memset(gBandWeightOffsets, 0, sizeof(gBandWeightOffsets));
-    memset(gBandWeightSums, 0, sizeof(gBandWeightSums));
+    memset(gAnalyzer.bandWeights, 0, sizeof(gAnalyzer.bandWeights));
+    memset(gAnalyzer.bandWeightOffsets, 0, sizeof(gAnalyzer.bandWeightOffsets));
+    memset(gAnalyzer.bandWeightSums, 0, sizeof(gAnalyzer.bandWeightSums));
     float upper = std::min(16000.0f, sampleRate * 0.5f);
     float ratio = powf(upper / 50.0f, 1.0f / kFeatureCount);
     float binWidth = sampleRate / kAnalysisFrames;
@@ -61,7 +62,7 @@ void BuildBandWeights(float sampleRate) {
 
     float lower = 50.0f;
     for (uint32_t band = 0; band < kFeatureCount; ++band) {
-        gBandWeightOffsets[band] = weightCount;
+        gAnalyzer.bandWeightOffsets[band] = weightCount;
         float upperBand = band + 1 == kFeatureCount ? upper : lower * ratio;
         for (uint32_t bin = 0; bin < kFFTBinCount; ++bin) {
             float center = bin * binWidth;
@@ -73,17 +74,16 @@ void BuildBandWeights(float sampleRate) {
                           std::max(lower, binLower));
             if (overlap > 0) {
                 float weight = overlap / std::max(binWidth, 1.0f);
-                if (weightCount < kMaximumBandWeights) {
-                    gBandWeights[weightCount++] = {
-                        static_cast<uint16_t>(bin), weight};
-                    gBandWeightSums[band] += weight;
-                }
+                assert(weightCount < kMaximumBandWeights);
+                gAnalyzer.bandWeights[weightCount++] = {
+                    static_cast<uint16_t>(bin), weight};
+                gAnalyzer.bandWeightSums[band] += weight;
             }
         }
         lower = upperBand;
     }
-    gBandWeightOffsets[kFeatureCount] = weightCount;
-    gBandSampleRate = sampleRate;
+    gAnalyzer.bandWeightOffsets[kFeatureCount] = weightCount;
+    gAnalyzer.bandSampleRate = sampleRate;
 }
 
 } // namespace
@@ -95,122 +95,113 @@ bool ProduceFeatureFrame(uint64_t now, FeatureFrame *frame) {
     }
 
     bool stale =
-        gLastAudioNs == 0 ||
-        now - gLastAudioNs > MSHFAudioActivity::kCaptureStaleNanoseconds;
-    if (gRollingCount < kAnalysisFrames && !stale) {
+        gAnalyzer.lastAudioNs == 0 ||
+        now - gAnalyzer.lastAudioNs > MSHFAudioActivity::kCaptureStaleNanoseconds;
+    if (gAnalyzer.rollingCount < kAnalysisFrames && !stale) {
         return false;
     }
 
     if (stale) {
-        memset(gRawWindow, 0, sizeof(gRawWindow));
+        memset(gAnalyzer.rawWindow, 0, sizeof(gAnalyzer.rawWindow));
     } else {
-        uint32_t firstCount = kAnalysisFrames - gRollingWrite;
-        memcpy(gRawWindow, gRollingSamples + gRollingWrite,
+        uint32_t firstCount = kAnalysisFrames - gAnalyzer.rollingWrite;
+        memcpy(gAnalyzer.rawWindow, gAnalyzer.rollingSamples + gAnalyzer.rollingWrite,
                firstCount * sizeof(float));
-        memcpy(gRawWindow + firstCount, gRollingSamples,
-               gRollingWrite * sizeof(float));
+        memcpy(gAnalyzer.rawWindow + firstCount, gAnalyzer.rollingSamples,
+               gAnalyzer.rollingWrite * sizeof(float));
     }
 
-    double deltaSeconds = gLastAnalysisNs
-                              ? (double)(now - gLastAnalysisNs) / NSEC_PER_SEC
-                              : 1.0 / std::max<uint16_t>(gProductionRate, 1);
-    gLastAnalysisNs = now;
+    double deltaSeconds = gAnalyzer.lastAnalysisNs
+                              ? (double)(now - gAnalyzer.lastAnalysisNs) / NSEC_PER_SEC
+                              : 1.0 / std::max<uint16_t>(gServer.productionRate, 1);
+    gAnalyzer.lastAnalysisNs = now;
 
-    bool active = gActivityGate.active();
+    bool active = gAnalyzer.activityGate.active();
     float rms = 0;
     float peak = 0;
-    if (active) {
-        vDSP_rmsqv(gRawWindow, 1, &rms, kAnalysisFrames);
-        vDSP_maxmgv(gRawWindow, 1, &peak, kAnalysisFrames);
-    }
+    if (!active) {
+        memset(frame->waveform, 0, sizeof(frame->waveform));
+        memset(frame->spectrum, 0, sizeof(frame->spectrum));
+        memset(gAnalyzer.smoothedSpectrum, 0,
+               sizeof(gAnalyzer.smoothedSpectrum));
+        gAnalyzer.smoothedRMS = 0;
+        gAnalyzer.smoothedPeak = 0;
+    } else {
+        const MSHFFeatureDSP::SmoothingCoefficients coefficients =
+            MSHFFeatureDSP::MakeSmoothingCoefficients(deltaSeconds);
+        vDSP_rmsqv(gAnalyzer.rawWindow, 1, &rms, kAnalysisFrames);
+        vDSP_maxmgv(gAnalyzer.rawWindow, 1, &peak, kAnalysisFrames);
 
-    if ((gRequestedFeatureMask & MSHFFeatureMaskWaveform) && active) {
+    if (gServer.requestedFeatureMask & MSHFFeatureMaskWaveform) {
         MSHFFeatureDSP::SelectCompatibilityWaveform(
-            gRawWindow, kAnalysisFrames, frame->waveform, kFeatureCount);
+            gAnalyzer.rawWindow, kAnalysisFrames, frame->waveform, kFeatureCount);
     } else {
         memset(frame->waveform, 0, sizeof(frame->waveform));
     }
 
-    if ((gRequestedFeatureMask & MSHFFeatureMaskSpectrum) && active) {
+    if (gServer.requestedFeatureMask & MSHFFeatureMaskSpectrum) {
         float mean = 0;
-        vDSP_meanv(gRawWindow, 1, &mean, kAnalysisFrames);
+        vDSP_meanv(gAnalyzer.rawWindow, 1, &mean, kAnalysisFrames);
         float negativeMean = -mean;
-        vDSP_vsadd(gRawWindow, 1, &negativeMean, gFFTInput, 1,
+        vDSP_vsadd(gAnalyzer.rawWindow, 1, &negativeMean, gAnalyzer.fftInput, 1,
                    kAnalysisFrames);
-        vDSP_vmul(gFFTInput, 1, gHannWindow, 1, gFFTInput, 1,
+        vDSP_vmul(gAnalyzer.fftInput, 1, gAnalyzer.hannWindow, 1, gAnalyzer.fftInput, 1,
                   kAnalysisFrames);
-        DSPSplitComplex split{gFFTSplitReal, gFFTSplitImag};
-        vDSP_ctoz(reinterpret_cast<const DSPComplex *>(gFFTInput), 2,
-                  &split, 1, kFFTComplexCount);
-        vDSP_fft_zrip(gFFTSetup, &split, 1, 11, FFT_FORWARD);
+        MSHFFeatureDSP::ComputeNormalizedPower(
+            gAnalyzer.fftInput, kAnalysisFrames, kFFTLog2,
+            gAnalyzer.fftSetup, gAnalyzer.windowPowerGain,
+            gAnalyzer.fftSplitReal, gAnalyzer.fftSplitImag,
+            gAnalyzer.fftPower);
 
-        gFFTPower[0] = split.realp[0] * split.realp[0];
-        gFFTPower[kAnalysisFrames / 2] =
-            split.imagp[0] * split.imagp[0];
-        DSPSplitComplex interior{split.realp + 1, split.imagp + 1};
-        vDSP_zvmags(&interior, 1, gFFTPower + 1, 1,
-                    kFFTComplexCount - 1);
-        float normalization =
-            0.5f /
-            (kAnalysisFrames * kAnalysisFrames * gWindowPowerGain);
-        vDSP_vsmul(gFFTPower, 1, &normalization, gFFTPower, 1,
-                   kFFTBinCount);
-        gFFTPower[0] *= 0.5f;
-        gFFTPower[kAnalysisFrames / 2] *= 0.5f;
-
-        if (gBandSampleRate != (float)source->format.mSampleRate) {
+        if (gAnalyzer.bandSampleRate != (float)source->format.mSampleRate) {
             BuildBandWeights((float)source->format.mSampleRate);
         }
         for (uint32_t band = 0; band < kFeatureCount; ++band) {
             float weightedPower = 0;
-            for (uint16_t index = gBandWeightOffsets[band];
-                 index < gBandWeightOffsets[band + 1]; ++index) {
-                const BandWeight &entry = gBandWeights[index];
-                weightedPower += gFFTPower[entry.bin] * entry.weight;
+            for (uint16_t index = gAnalyzer.bandWeightOffsets[band];
+                 index < gAnalyzer.bandWeightOffsets[band + 1]; ++index) {
+                const BandWeight &entry = gAnalyzer.bandWeights[index];
+                weightedPower += gAnalyzer.fftPower[entry.bin] * entry.weight;
             }
             float power = weightedPower /
-                          std::max(gBandWeightSums[band], 0.000001f);
-            gBandDecibels[band] =
+                          std::max(gAnalyzer.bandWeightSums[band], 0.000001f);
+            gAnalyzer.bandDecibels[band] =
                 10.0f * log10f(std::max(power, 1.0e-8f));
         }
-        MSHFFeatureDSP::ShapeSpectrum(gBandDecibels, kFeatureCount, rms,
-                                      gSpectrumTargets);
+        MSHFFeatureDSP::ShapeSpectrum(gAnalyzer.bandDecibels, kFeatureCount, rms,
+                                      gAnalyzer.spectrumTargets);
         for (uint32_t band = 0; band < kFeatureCount; ++band) {
-            gSmoothedSpectrum[band] =
-                Smooth(gSmoothedSpectrum[band], gSpectrumTargets[band],
-                       deltaSeconds);
-            frame->spectrum[band] = gSmoothedSpectrum[band];
-        }
-    } else if (gRequestedFeatureMask & MSHFFeatureMaskSpectrum) {
-        for (uint32_t band = 0; band < kFeatureCount; ++band) {
-            gSmoothedSpectrum[band] =
-                Smooth(gSmoothedSpectrum[band], 0.0f, deltaSeconds);
-            frame->spectrum[band] = gSmoothedSpectrum[band];
+            gAnalyzer.smoothedSpectrum[band] =
+                MSHFFeatureDSP::Smooth(gAnalyzer.smoothedSpectrum[band],
+                                       gAnalyzer.spectrumTargets[band],
+                                       coefficients);
+            frame->spectrum[band] = gAnalyzer.smoothedSpectrum[band];
         }
     } else {
         memset(frame->spectrum, 0, sizeof(frame->spectrum));
     }
 
-    gSmoothedRMS = Smooth(gSmoothedRMS, active ? rms : 0.0f,
-                          deltaSeconds);
-    gSmoothedPeak = Smooth(gSmoothedPeak, active ? peak : 0.0f,
-                           deltaSeconds);
+        gAnalyzer.smoothedRMS = MSHFFeatureDSP::Smooth(
+            gAnalyzer.smoothedRMS, rms, coefficients);
+        gAnalyzer.smoothedPeak = MSHFFeatureDSP::Smooth(
+            gAnalyzer.smoothedPeak, peak, coefficients);
+    }
 
     frame->streamEpoch = source->streamEpoch;
     frame->sampleRate = (float)source->format.mSampleRate;
-    frame->rms = active ? gSmoothedRMS : 0.0f;
-    frame->peak = active ? gSmoothedPeak : 0.0f;
+    frame->rms = active ? gAnalyzer.smoothedRMS : 0.0f;
+    frame->peak = active ? gAnalyzer.smoothedPeak : 0.0f;
     frame->status |= MSHFFeatureStatusSystemMix;
-    if (gNonFiniteInputPending) {
+    if (gAnalyzer.nonFiniteInputPending) {
         frame->status |= MSHFFeatureStatusNonFiniteInput;
-        gNonFiniteInputPending = false;
+        gAnalyzer.nonFiniteInputPending = false;
     }
     if (peak >= 0.999f) {
         frame->status |= MSHFFeatureStatusClipping;
     }
-    if (gDSPDiscontinuity) {
+    if (gAnalyzer.dspDiscontinuity) {
         frame->status |= MSHFFeatureStatusDiscontinuity;
-        gDSPDiscontinuity = false;
+        gAnalyzer.dspDiscontinuity = false;
     }
     if (!active) {
         frame->status |= MSHFFeatureStatusSilence;
@@ -219,14 +210,14 @@ bool ProduceFeatureFrame(uint64_t now, FeatureFrame *frame) {
 }
 
 bool ConfigureDSP() {
-    gFFTSetup = vDSP_create_fftsetup(11, kFFTRadix2);
-    if (!gFFTSetup) {
+    gAnalyzer.fftSetup = vDSP_create_fftsetup(kFFTLog2, kFFTRadix2);
+    if (!gAnalyzer.fftSetup) {
         return false;
     }
-    vDSP_hann_window(gHannWindow, kAnalysisFrames, vDSP_HANN_DENORM);
+    vDSP_hann_window(gAnalyzer.hannWindow, kAnalysisFrames, vDSP_HANN_DENORM);
     float power = 0;
-    vDSP_measqv(gHannWindow, 1, &power, kAnalysisFrames);
-    gWindowPowerGain = std::max(power, 0.000001f);
+    vDSP_measqv(gAnalyzer.hannWindow, 1, &power, kAnalysisFrames);
+    gAnalyzer.windowPowerGain = std::max(power, 0.000001f);
     return true;
 }
 
