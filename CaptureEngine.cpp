@@ -18,104 +18,33 @@ Candidate *FindCandidate(AudioUnit unit) {
     return nullptr;
 }
 
-bool IsEligibleUnit(AudioUnit unit) {
-    if (!unit) {
-        return false;
-    }
-    AudioComponent component = AudioComponentInstanceGetComponent(unit);
-    AudioComponentDescription description{};
-    return component &&
-           AudioComponentGetDescription(component, &description) == noErr &&
-           description.componentSubType ==
-               kAudioUnitSubType_MultiChannelMixer;
+/// Channels in each buffer. Without interleaving, every channel has its own.
+UInt32 ChannelsPerBuffer(const AudioStreamBasicDescription &format) {
+    return format.mFormatFlags & kAudioFormatFlagIsNonInterleaved
+               ? 1
+               : format.mChannelsPerFrame;
 }
 
-bool DescribeSource(Candidate *candidate, SourceDescription *description) {
-    if (!candidate || !candidate->used || !candidate->initialized ||
-        !description) {
+bool DescribeSource(const Candidate &candidate, SourceDescription *description) {
+    if (!candidate.initialized) {
         return false;
     }
-
-    AudioComponent component = AudioComponentInstanceGetComponent(candidate->unit);
-    AudioComponentDescription componentDescription{};
-    if (!component ||
-        AudioComponentGetDescription(component, &componentDescription) != noErr ||
-        componentDescription.componentSubType !=
-            kAudioUnitSubType_MultiChannelMixer) {
-        return false;
+    AudioStreamBasicDescription format = kProcessTapFormat;
+    if (candidate.unit != kProcessTapUnit) {
+        UInt32 formatSize = sizeof(format);
+        if (AudioUnitGetProperty(candidate.unit, kAudioUnitProperty_StreamFormat,
+                                 kAudioUnitScope_Output, 0, &format,
+                                 &formatSize) != noErr ||
+            format.mFormatID != kAudioFormatLinearPCM ||
+            (format.mFormatFlags & kAudioFormatFlagIsFloat) == 0 ||
+            format.mBitsPerChannel != 32 || format.mSampleRate <= 0 ||
+            format.mChannelsPerFrame == 0 ||
+            format.mBytesPerFrame != ChannelsPerBuffer(format) * sizeof(float)) {
+            return false;
+        }
     }
-
-    AudioStreamBasicDescription format{};
-    UInt32 formatSize = sizeof(format);
-    if (AudioUnitGetProperty(candidate->unit, kAudioUnitProperty_StreamFormat,
-                             kAudioUnitScope_Output, 0, &format,
-                             &formatSize) != noErr ||
-        formatSize != sizeof(format)) {
-        return false;
-    }
-    if (format.mFormatID != kAudioFormatLinearPCM ||
-        (format.mFormatFlags & kAudioFormatFlagIsFloat) == 0 ||
-        format.mBitsPerChannel != 32 || format.mSampleRate <= 0 ||
-        !std::isfinite(format.mSampleRate)) {
-        return false;
-    }
-
-    CaptureLayout layout = CaptureLayout::Unsupported;
-    bool nonInterleaved =
-        (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
-    if (!nonInterleaved && format.mChannelsPerFrame == 1 &&
-        format.mBytesPerFrame == sizeof(float)) {
-        layout = CaptureLayout::MonoFloat32;
-    } else if (!nonInterleaved && format.mChannelsPerFrame == 2 &&
-               format.mBytesPerFrame == sizeof(float) * 2) {
-        layout = CaptureLayout::InterleavedStereoFloat32;
-    } else if (nonInterleaved && format.mChannelsPerFrame == 2 &&
-               format.mBytesPerFrame == sizeof(float)) {
-        layout = CaptureLayout::NonInterleavedStereoFloat32;
-    }
-    if (layout == CaptureLayout::Unsupported) {
-        return false;
-    }
-
-    UInt32 maximumFrames = 0;
-    UInt32 maximumFramesSize = sizeof(maximumFrames);
-    if (AudioUnitGetProperty(candidate->unit,
-                             kAudioUnitProperty_MaximumFramesPerSlice,
-                             kAudioUnitScope_Global, 0, &maximumFrames,
-                             &maximumFramesSize) != noErr ||
-        maximumFramesSize != sizeof(maximumFrames) || maximumFrames == 0) {
-        return false;
-    }
-    if (maximumFrames > kMaximumQuantum) {
-        return false;
-    }
-
-    description->unit = candidate->unit;
-    description->candidateGeneration = candidate->generation;
-    description->bus = 0;
-    description->format = format;
-    description->layout = layout;
-    description->maximumFrames = maximumFrames;
-    description->valid = true;
+    *description = {candidate.unit, candidate.generation, format, true};
     return true;
-}
-
-bool DescriptionsEqual(const SourceDescription &left,
-                       const SourceDescription &right) {
-    if (left.valid != right.valid) {
-        return false;
-    }
-    if (!left.valid) {
-        return true;
-    }
-    CaptureSource comparable{};
-    comparable.unit = left.unit;
-    comparable.candidateGeneration = left.candidateGeneration;
-    comparable.bus = left.bus;
-    comparable.format = left.format;
-    comparable.layout = left.layout;
-    comparable.maximumFrames = left.maximumFrames;
-    return SourceMatchesDescription(&comparable, right);
 }
 
 uint64_t NextSourceGeneration() {
@@ -139,27 +68,16 @@ uint32_t SourceSlotIndex(const CaptureSource *source) {
 }
 
 void QuarantineSource(SourceDrainHandle handle) {
-    if (!handle.source || handle.sourceGeneration == 0 ||
-        handle.source < gCapture.sourceSlots ||
-        handle.source >= gCapture.sourceSlots + kSourceSlotCount ||
-        handle.source->sourceGeneration.load(std::memory_order_acquire) !=
-            handle.sourceGeneration) {
+    if (handle.source->sourceGeneration.load(std::memory_order_acquire) !=
+        handle.sourceGeneration) {
         return;
     }
     const uint32_t slot = SourceSlotIndex(handle.source);
-    if (!gCapture.sourceQuarantined[slot] ||
-        gCapture.quarantinedGeneration[slot] != handle.sourceGeneration) {
-        gCapture.sourceQuarantined[slot] = true;
-        gCapture.quarantinedGeneration[slot] = handle.sourceGeneration;
-        ++gCapture.sourceQuarantineCount;
-    }
+    gCapture.sourceQuarantined[slot] = true;
+    gCapture.quarantinedGeneration[slot] = handle.sourceGeneration;
 }
 
 void ReapQuarantine(SourceDrainHandle handle) {
-    if (!handle.source || handle.source < gCapture.sourceSlots ||
-        handle.source >= gCapture.sourceSlots + kSourceSlotCount) {
-        return;
-    }
     const uint32_t slot = SourceSlotIndex(handle.source);
     if (gCapture.sourceQuarantined[slot] &&
         gCapture.quarantinedGeneration[slot] == handle.sourceGeneration &&
@@ -244,7 +162,9 @@ void ContinueTransition() {
         return;
     }
 
-    ReapQuarantine(CurrentDrainHandle());
+    if (gCapture.drainingSource) {
+        ReapQuarantine(CurrentDrainHandle());
+    }
 
     uint32_t sourceSlot = 0;
     CaptureSource *source = nullptr;
@@ -265,19 +185,14 @@ void ContinueTransition() {
     gCapture.transitionStartNs = 0;
     gCapture.transitionBackoff = {};
     if (!source) {
-        memset(&gCapture.pendingSource, 0, sizeof(gCapture.pendingSource));
+        gCapture.pendingSource = {};
         return;
     }
 
     gCapture.nextSourceSlot = (sourceSlot + 1) % kSourceSlotCount;
     uint64_t sourceGeneration = NextSourceGeneration();
-    source->unit = gCapture.pendingSource.unit;
-    source->candidateGeneration = gCapture.pendingSource.candidateGeneration;
     source->streamEpoch = gCapture.streamEpoch;
-    source->bus = gCapture.pendingSource.bus;
-    source->format = gCapture.pendingSource.format;
-    source->layout = gCapture.pendingSource.layout;
-    source->maximumFrames = gCapture.pendingSource.maximumFrames;
+    source->description = gCapture.pendingSource;
     source->sourceGeneration.store(sourceGeneration,
                                    std::memory_order_release);
     source->gate.store(0, std::memory_order_release);
@@ -286,82 +201,114 @@ void ContinueTransition() {
         std::memory_order_release);
     gCapture.captureEnabled.store(ClientCountOnControlQueue() > 0,
                                   std::memory_order_release);
-    memset(&gCapture.pendingSource, 0, sizeof(gCapture.pendingSource));
+    gCapture.pendingSource = {};
 }
 
-void SelectCandidate(Candidate *candidate) {
-    SourceDescription description{};
-    if (DescribeBestSource(candidate, &description)) {
-        BeginTransition(&description);
-    } else {
-        BeginTransition(nullptr);
-    }
-}
+/// The first two channels of a quantum. With only one, that one twice.
+struct RenderedChannels {
+    const float *left;
+    const float *right;
+    vDSP_Stride stride;
+};
 
-bool ValidateBuffers(const CaptureSource *source, UInt32 frames,
-                     const AudioBufferList *buffers) {
-    if (!source || !buffers || frames == 0 || frames > kMaximumQuantum ||
-        frames > source->maximumFrames) {
+/// Finds them, unless the buffers aren't what the source announced.
+bool FindChannels(const AudioStreamBasicDescription &format, UInt32 frames,
+                  const AudioBufferList *buffers, RenderedChannels *channels) {
+    const UInt32 perBuffer = ChannelsPerBuffer(format);
+    if (!buffers || frames == 0 || frames > kMaximumQuantum ||
+        buffers->mNumberBuffers != format.mChannelsPerFrame / perBuffer) {
         return false;
     }
-
-    switch (source->layout) {
-    case CaptureLayout::MonoFloat32:
-        return buffers->mNumberBuffers == 1 &&
-               buffers->mBuffers[0].mNumberChannels == 1 &&
-               buffers->mBuffers[0].mData &&
-               buffers->mBuffers[0].mDataByteSize >= frames * sizeof(float);
-    case CaptureLayout::InterleavedStereoFloat32:
-        return buffers->mNumberBuffers == 1 &&
-               buffers->mBuffers[0].mNumberChannels == 2 &&
-               buffers->mBuffers[0].mData &&
-               buffers->mBuffers[0].mDataByteSize >=
-                   frames * sizeof(float) * 2;
-    case CaptureLayout::NonInterleavedStereoFloat32:
-        return buffers->mNumberBuffers == 2 &&
-               buffers->mBuffers[0].mNumberChannels == 1 &&
-               buffers->mBuffers[1].mNumberChannels == 1 &&
-               buffers->mBuffers[0].mData && buffers->mBuffers[1].mData &&
-               buffers->mBuffers[0].mDataByteSize >= frames * sizeof(float) &&
-               buffers->mBuffers[1].mDataByteSize >= frames * sizeof(float);
-    default:
-        return false;
+    const AudioBuffer &first = buffers->mBuffers[0];
+    const AudioBuffer &second =
+        buffers->mBuffers[buffers->mNumberBuffers > 1 ? 1 : 0];
+    for (const AudioBuffer *buffer : {&first, &second}) {
+        if (buffer->mNumberChannels != perBuffer || !buffer->mData ||
+            buffer->mDataByteSize < frames * perBuffer * sizeof(float)) {
+            return false;
+        }
     }
+    channels->left = static_cast<const float *>(first.mData);
+    channels->right =
+        static_cast<const float *>(second.mData) + (perBuffer > 1 ? 1 : 0);
+    channels->stride = perBuffer;
+    return true;
 }
 
-void WriteCapturedSegment(const CaptureSource *source,
-                          const AudioBufferList *buffers,
-                          uint32_t sourceOffset, float *destination,
-                          uint32_t frameCount, bool silence) {
+/// Mixes part of a quantum down to one channel.
+void WriteCapturedSegment(const RenderedChannels &channels, uint32_t sourceOffset,
+                          float *destination, uint32_t frameCount, bool silence) {
     if (silence) {
         vDSP_vclr(destination, 1, frameCount);
         return;
     }
-    if (source->layout == CaptureLayout::MonoFloat32) {
-        const float *mono =
-            static_cast<const float *>(buffers->mBuffers[0].mData);
-        memcpy(destination, mono + sourceOffset, frameCount * sizeof(float));
-        return;
-    }
-
     const float half = 0.5f;
-    if (source->layout == CaptureLayout::InterleavedStereoFloat32) {
-        const float *stereo =
-            static_cast<const float *>(buffers->mBuffers[0].mData) +
-            sourceOffset * 2;
-        vDSP_vasm(stereo, 2, stereo + 1, 2, &half, destination, 1,
-                  frameCount);
+    const vDSP_Stride offset = sourceOffset * channels.stride;
+    vDSP_vasm(channels.left + offset, channels.stride, channels.right + offset,
+              channels.stride, &half, destination, 1, frameCount);
+}
+
+/// Copies one completed render quantum into the capture rings.
+///
+/// Threading: Called from an arbitrary AudioUnit real-time render thread.
+/// Real-time constraints: Must not allocate, block, dispatch, log, query the
+/// AudioUnit, touch Objective-C objects, or perform socket/FFT work.
+/// Synchronization: The descriptor release-store publishes all sample writes.
+/// Failure behavior: Drops the complete quantum and marks a discontinuity;
+/// partial quanta are never published.
+void CaptureRenderedAudio(const CaptureSource *source,
+                          AudioUnitRenderActionFlags actionFlags,
+                          UInt32 frames, const AudioBufferList *buffers) {
+    RenderedChannels channels;
+    if (!FindChannels(source->description.format, frames, buffers, &channels)) {
+        gCapture.captureFaults.fetch_or(CaptureFaultInvalidBuffer,
+                                std::memory_order_release);
+        gCapture.refreshRequested.store(true, std::memory_order_release);
         return;
     }
 
-    const float *left =
-        static_cast<const float *>(buffers->mBuffers[0].mData) + sourceOffset;
-    const float *right =
-        static_cast<const float *>(buffers->mBuffers[1].mData) + sourceOffset;
-    vDSP_vasm(left, 1, right, 1, &half, destination, 1, frameCount);
+    uint64_t descriptorWrite =
+        gCapture.descriptorWrite.load(std::memory_order_relaxed);
+    uint64_t descriptorRead =
+        gCapture.descriptorRead.load(std::memory_order_acquire);
+    uint64_t sampleWrite = gCapture.sampleWrite.load(std::memory_order_relaxed);
+    uint64_t sampleRead = gCapture.sampleRead.load(std::memory_order_acquire);
+    if (descriptorWrite - descriptorRead >= kDescriptorCapacity ||
+        sampleWrite - sampleRead + frames > kRingCapacity) {
+        gCapture.captureFaults.fetch_or(CaptureFaultRingOverrun,
+                                std::memory_order_release);
+        return;
+    }
+
+    bool silence =
+        (actionFlags & kAudioUnitRenderAction_OutputIsSilence) != 0;
+    uint32_t ringOffset = (uint32_t)(sampleWrite % kRingCapacity);
+    uint32_t firstCount = std::min(frames, kRingCapacity - ringOffset);
+    WriteCapturedSegment(channels, 0, gCapture.sampleRing + ringOffset, firstCount,
+                         silence);
+    if (firstCount < frames) {
+        WriteCapturedSegment(channels, firstCount, gCapture.sampleRing,
+                             frames - firstCount, silence);
+    }
+
+    QuantumDescriptor &descriptor =
+        gCapture.descriptorRing[descriptorWrite % kDescriptorCapacity];
+    descriptor.streamEpoch = source->streamEpoch;
+    descriptor.sampleStart = sampleWrite;
+    descriptor.frameCount = frames;
+    descriptor.flags = silence ? QuantumFlagSilence : 0;
+    gCapture.sampleWrite.store(sampleWrite + frames, std::memory_order_relaxed);
+    gCapture.descriptorWrite.store(descriptorWrite + 1, std::memory_order_release);
 }
 
 } // namespace
+
+bool IsEligibleUnit(AudioUnit unit) {
+    AudioComponentDescription description{};
+    return AudioComponentGetDescription(AudioComponentInstanceGetComponent(unit),
+                                        &description) == noErr &&
+           description.componentSubType == kAudioUnitSubType_MultiChannelMixer;
+}
 
 /// Admits one callback into a source slot unless teardown has closed its gate.
 /// This operation is lock-free and never waits.
@@ -416,7 +363,7 @@ CaptureSource *ActiveSourceOnControlQueue() {
 }
 
 bool WaitForSourceDrain(SourceDrainHandle handle) {
-    if (!handle.source || handle.sourceGeneration == 0) {
+    if (!handle.source) {
         return true;
     }
     uint32_t yields = 0;
@@ -433,7 +380,6 @@ bool WaitForSourceDrain(SourceDrainHandle handle) {
             if (MSHFLifecyclePolicy::ShouldQuarantine(elapsedNs)) {
                 RunControlSync(^{
                   QuarantineSource(handle);
-                  ++gCapture.sourceDrainTimeoutCount;
                 });
                 return false;
             }
@@ -446,64 +392,30 @@ bool WaitForSourceDrain(SourceDrainHandle handle) {
     return true;
 }
 
-Candidate *NewestInitializedCandidate() {
-    Candidate *newest = nullptr;
-    for (Candidate &candidate : gCapture.candidates) {
-        if (candidate.used && candidate.initialized &&
-            (!newest || candidate.order > newest->order)) {
-            newest = &candidate;
-        }
-    }
-    return newest;
-}
-
-bool DescribeBestSource(Candidate *preferred,
-                        SourceDescription *description) {
-    if (!description) {
-        return false;
-    }
-    if (preferred && DescribeSource(preferred, description)) {
-        return true;
-    }
-
-    Candidate *best = nullptr;
-    SourceDescription bestDescription{};
-    for (Candidate &candidate : gCapture.candidates) {
-        if (&candidate == preferred || !candidate.used ||
-            !candidate.initialized || (best && candidate.order <= best->order)) {
+/// The newest unit. One with a single channel only counts if none has more: next to a
+/// stereo mix, it isn't the music.
+bool DescribeBestSource(SourceDescription *description) {
+    uint64_t bestRank = 0;
+    for (const Candidate &candidate : gCapture.candidates) {
+        SourceDescription found{};
+        if (!candidate.used || !DescribeSource(candidate, &found)) {
             continue;
         }
-        SourceDescription candidateDescription{};
-        if (DescribeSource(&candidate, &candidateDescription)) {
-            best = &candidate;
-            bestDescription = candidateDescription;
+        const uint64_t manyChannels = found.format.mChannelsPerFrame > 1 ? 1 : 0;
+        const uint64_t rank = manyChannels << 63 | candidate.order;
+        if (rank > bestRank) {
+            bestRank = rank;
+            *description = found;
         }
     }
-    if (!best) {
-        return false;
-    }
-    *description = bestDescription;
-    return true;
+    return bestRank != 0;
 }
 
-bool SourceMatchesDescription(const CaptureSource *source,
-                              const SourceDescription &description) {
-    if (!source || !description.valid || source->unit != description.unit ||
-        source->candidateGeneration != description.candidateGeneration ||
-        source->bus != description.bus || source->layout != description.layout ||
-        source->maximumFrames != description.maximumFrames) {
-        return false;
-    }
-    const AudioStreamBasicDescription &left = source->format;
-    const AudioStreamBasicDescription &right = description.format;
-    return left.mSampleRate == right.mSampleRate &&
-           left.mFormatID == right.mFormatID &&
-           left.mFormatFlags == right.mFormatFlags &&
-           left.mBytesPerPacket == right.mBytesPerPacket &&
-           left.mFramesPerPacket == right.mFramesPerPacket &&
-           left.mBytesPerFrame == right.mBytesPerFrame &&
-           left.mChannelsPerFrame == right.mChannelsPerFrame &&
-           left.mBitsPerChannel == right.mBitsPerChannel;
+bool SameDescription(const SourceDescription &left,
+                     const SourceDescription &right) {
+    return left.valid == right.valid && left.unit == right.unit &&
+           left.candidateGeneration == right.candidateGeneration &&
+           memcmp(&left.format, &right.format, sizeof(left.format)) == 0;
 }
 
 /// Begins or retargets a source transition on the serial control queue.
@@ -512,14 +424,14 @@ bool SourceMatchesDescription(const CaptureSource *source,
 SourceDrainHandle BeginTransition(const SourceDescription *description) {
     CaptureSource *active = ActiveSourceOnControlQueue();
     if (description) {
-        if (!gCapture.transitionScheduled &&
-            SourceMatchesDescription(active, *description)) {
+        if (!gCapture.transitionScheduled && active &&
+            SameDescription(active->description, *description)) {
             gCapture.captureEnabled.store(ClientCountOnControlQueue() > 0,
                                   std::memory_order_release);
             return CurrentDrainHandle();
         }
         if (gCapture.transitionScheduled &&
-            DescriptionsEqual(gCapture.pendingSource, *description)) {
+            SameDescription(gCapture.pendingSource, *description)) {
             return CurrentDrainHandle();
         }
     } else if ((!gCapture.transitionScheduled && !active) ||
@@ -531,7 +443,7 @@ SourceDrainHandle BeginTransition(const SourceDescription *description) {
     if (description) {
         gCapture.pendingSource = *description;
     } else {
-        memset(&gCapture.pendingSource, 0, sizeof(gCapture.pendingSource));
+        gCapture.pendingSource = {};
     }
     gCapture.captureEnabled.store(false, std::memory_order_release);
     uint64_t activeToken =
@@ -557,16 +469,13 @@ SourceDrainHandle BeginTransition(const SourceDescription *description) {
     return drainHandle;
 }
 
-bool RegisterCandidate(AudioUnit unit, bool initialized) {
-    if (!IsEligibleUnit(unit)) {
-        return false;
-    }
+void RegisterCandidate(AudioUnit unit) {
     Candidate *candidate = FindCandidate(unit);
     if (!candidate) {
         for (Candidate &slot : gCapture.candidates) {
             if (!slot.used) {
                 candidate = &slot;
-                memset(candidate, 0, sizeof(*candidate));
+                *candidate = {};
                 candidate->unit = unit;
                 candidate->used = true;
                 candidate->generation = ++gCapture.candidateGeneration;
@@ -574,38 +483,16 @@ bool RegisterCandidate(AudioUnit unit, bool initialized) {
             }
         }
     }
-    if (!candidate) {
-        ++gCapture.candidateSaturationCount;
-        return false;
-    }
-
-    bool becameInitialized = initialized && !candidate->initialized;
-    if (!becameInitialized) {
-        return true;
+    if (!candidate || candidate->initialized) {
+        return;
     }
     candidate->initialized = true;
     candidate->order = ++gCapture.candidateOrder;
-    SourceDescription description{};
-    if (DescribeSource(candidate, &description)) {
-        SelectCandidate(candidate);
-    }
-    return true;
+    RefreshActiveSource();
 }
 
 void RequestRefreshForPropertyChange(AudioUnit unit) {
-    Candidate *candidate = FindCandidate(unit);
-    if (!candidate || !candidate->initialized) {
-        return;
-    }
-    CaptureSource *active = ActiveSourceOnControlQueue();
-    bool activeCandidate = active && active->unit == unit &&
-                           active->candidateGeneration ==
-                               candidate->generation;
-    bool pendingCandidate = gCapture.pendingSource.valid &&
-                            gCapture.pendingSource.unit == unit &&
-                            gCapture.pendingSource.candidateGeneration ==
-                                candidate->generation;
-    if (activeCandidate || pendingCandidate || !active) {
+    if (FindCandidate(unit)) {
         gCapture.refreshRequested.store(true, std::memory_order_release);
     }
 }
@@ -617,12 +504,13 @@ CandidateRollback DeactivateCandidate(AudioUnit unit) {
     }
     CandidateRollback rollback{candidate, *candidate, {}};
     SourceDrainHandle existingDrain{};
-    if (gCapture.drainingSource && gCapture.drainingSource->unit == unit) {
+    if (gCapture.drainingSource && gCapture.drainingSource->description.unit == unit) {
         existingDrain = CurrentDrainHandle();
     } else {
         for (uint32_t slot = 0; slot < kSourceSlotCount; ++slot) {
             CaptureSource *source = &gCapture.sourceSlots[slot];
-            if (gCapture.sourceQuarantined[slot] && source->unit == unit) {
+            if (gCapture.sourceQuarantined[slot] &&
+                source->description.unit == unit) {
                 existingDrain = {source,
                                  gCapture.quarantinedGeneration[slot]};
                 break;
@@ -630,17 +518,12 @@ CandidateRollback DeactivateCandidate(AudioUnit unit) {
         }
     }
     CaptureSource *active = ActiveSourceOnControlQueue();
-    bool wasActive = active && active->unit == unit;
+    bool wasActive = active && active->description.unit == unit;
     candidate->initialized = false;
     candidate->generation = ++gCapture.candidateGeneration;
 
     if (wasActive || (gCapture.pendingSource.valid && gCapture.pendingSource.unit == unit)) {
-        Candidate *replacement = NewestInitializedCandidate();
-        SourceDescription description{};
-        SourceDrainHandle newDrain =
-            DescribeBestSource(replacement, &description)
-                ? BeginTransition(&description)
-                : BeginTransition(nullptr);
+        SourceDrainHandle newDrain = RefreshActiveSource();
         rollback.drainHandle = newDrain.source ? newDrain : existingDrain;
         return rollback;
     }
@@ -653,12 +536,7 @@ void RestoreCandidate(const CandidateRollback &rollback) {
         return;
     }
     *rollback.candidate = rollback.previous;
-    if (rollback.drainHandle.source &&
-        rollback.drainHandle.source->unit == rollback.previous.unit) {
-        SelectCandidate(rollback.candidate);
-    } else {
-        RefreshActiveSource();
-    }
+    RefreshActiveSource();
 }
 
 void RestoreCandidateWithoutPublication(const CandidateRollback &rollback) {
@@ -673,77 +551,48 @@ void CommitCandidateDeactivation(const CandidateRollback &rollback,
         return;
     }
     uint64_t generation = rollback.candidate->generation;
-    memset(rollback.candidate, 0, sizeof(*rollback.candidate));
+    *rollback.candidate = {};
     rollback.candidate->generation = generation;
 }
 
-void RefreshActiveSource() {
-    CaptureSource *active = ActiveSourceOnControlQueue();
-    Candidate *candidate = active ? FindCandidate(active->unit)
-                                  : NewestInitializedCandidate();
+SourceDrainHandle RefreshActiveSource() {
     SourceDescription description{};
-    if (DescribeBestSource(candidate, &description)) {
-        if (SourceMatchesDescription(active, description) ||
-            (gCapture.transitionScheduled &&
-             DescriptionsEqual(gCapture.pendingSource, description))) {
-            return;
-        }
-        BeginTransition(&description);
-    } else if (active || gCapture.transitionScheduled || gCapture.pendingSource.valid) {
-        BeginTransition(nullptr);
-    }
+    return BeginTransition(DescribeBestSource(&description) ? &description : nullptr);
 }
 
-/// Copies one completed render quantum into the capture rings.
+/// Forwards one quantum if its unit is the currently published source.
 ///
-/// Threading: Called from an arbitrary AudioUnit real-time render thread.
-/// Real-time constraints: Must not allocate, block, dispatch, log, query the
-/// AudioUnit, touch Objective-C objects, or perform socket/FFT work.
-/// Synchronization: The descriptor release-store publishes all sample writes.
-/// Failure behavior: Drops the complete quantum and marks a discontinuity;
-/// partial quanta are never published.
-void CaptureRenderedAudio(CaptureSource *source,
-                          AudioUnitRenderActionFlags actionFlags,
-                          UInt32 frames, const AudioBufferList *buffers) {
-    if (!ValidateBuffers(source, frames, buffers)) {
-        gCapture.captureFaults.fetch_or(CaptureFaultInvalidBuffer,
-                                std::memory_order_release);
-        gCapture.refreshRequested.store(true, std::memory_order_release);
+/// Threading and real-time constraints: As `CaptureRenderedAudio`.
+void CaptureFromUnit(AudioUnit unit, UInt32 bus,
+                     AudioUnitRenderActionFlags actionFlags, UInt32 frames,
+                     const AudioBufferList *buffers) {
+    if (bus != 0 || !gCapture.captureEnabled.load(std::memory_order_acquire)) {
         return;
     }
-
-    uint64_t descriptorWrite =
-        gCapture.descriptorWrite.load(std::memory_order_relaxed);
-    uint64_t descriptorRead =
-        gCapture.descriptorRead.load(std::memory_order_acquire);
-    uint64_t sampleWrite = gCapture.sampleWrite.load(std::memory_order_relaxed);
-    uint64_t sampleRead = gCapture.sampleRead.load(std::memory_order_acquire);
-    if (descriptorWrite - descriptorRead >= kDescriptorCapacity ||
-        sampleWrite - sampleRead + frames > kRingCapacity) {
-        gCapture.captureFaults.fetch_or(CaptureFaultRingOverrun,
-                                std::memory_order_release);
+    uint64_t activeToken =
+        gCapture.activeSourceToken.load(std::memory_order_acquire);
+    uint64_t sourceGeneration = 0;
+    CaptureSource *source = SourceForToken(activeToken, &sourceGeneration);
+    if (!source || !GateEnter(source)) {
         return;
     }
-
-    bool silence =
-        (actionFlags & kAudioUnitRenderAction_OutputIsSilence) != 0;
-    uint32_t ringOffset = (uint32_t)(sampleWrite % kRingCapacity);
-    uint32_t firstCount = std::min(frames, kRingCapacity - ringOffset);
-    WriteCapturedSegment(source, buffers, 0, gCapture.sampleRing + ringOffset,
-                         firstCount, silence);
-    if (firstCount < frames) {
-        WriteCapturedSegment(source, buffers, firstCount, gCapture.sampleRing,
-                             frames - firstCount, silence);
+    if (gCapture.activeSourceToken.load(std::memory_order_acquire) != activeToken ||
+        source->sourceGeneration.load(std::memory_order_acquire) !=
+            sourceGeneration ||
+        !gCapture.captureEnabled.load(std::memory_order_acquire) ||
+        source->description.unit != unit) {
+        GateExit(source);
+        return;
     }
-
-    QuantumDescriptor &descriptor =
-        gCapture.descriptorRing[descriptorWrite % kDescriptorCapacity];
-    descriptor.streamEpoch = source->streamEpoch;
-    descriptor.sampleStart = sampleWrite;
-    descriptor.frameCount = frames;
-    descriptor.flags = silence ? QuantumFlagSilence : 0;
-    gCapture.sampleWrite.store(sampleWrite + frames, std::memory_order_relaxed);
-    gCapture.descriptorWrite.store(descriptorWrite + 1, std::memory_order_release);
+    if (gCapture.writerBusy.test_and_set(std::memory_order_acquire)) {
+        gCapture.captureFaults.fetch_or(CaptureFaultWriterBusy,
+                                std::memory_order_release);
+        GateExit(source);
+        return;
+    }
+    CaptureRenderedAudio(source, actionFlags, frames, buffers);
+    gCapture.writerBusy.clear(std::memory_order_release);
+    GateExit(source);
 }
 
 /// Drains complete descriptors on the serial control queue and feeds the
@@ -755,8 +604,10 @@ void DrainAudioRing(uint64_t now) {
     if (captureFaults != 0) {
         uint64_t descriptorEnd =
             gCapture.descriptorWrite.load(std::memory_order_acquire);
+        uint64_t descriptorStart =
+            gCapture.descriptorRead.load(std::memory_order_relaxed);
         uint64_t sampleEnd = gCapture.sampleRead.load(std::memory_order_relaxed);
-        if (descriptorEnd > 0) {
+        if (descriptorEnd > descriptorStart) {
             const QuantumDescriptor &last =
                 gCapture.descriptorRing[(descriptorEnd - 1) % kDescriptorCapacity];
             sampleEnd = last.sampleStart + last.frameCount;
@@ -776,7 +627,7 @@ void DrainAudioRing(uint64_t now) {
     }
 
     CaptureSource *source = ActiveSourceOnControlQueue();
-    double sampleRate = source ? source->format.mSampleRate : 0;
+    double sampleRate = source ? source->description.format.mSampleRate : 0;
     uint64_t read = gCapture.descriptorRead.load(std::memory_order_relaxed);
     uint64_t write = gCapture.descriptorWrite.load(std::memory_order_acquire);
     bool received = false;
@@ -789,17 +640,16 @@ void DrainAudioRing(uint64_t now) {
             gAnalyzer.activityGate.BreakContinuity();
             gAnalyzer.dspDiscontinuity = true;
         } else {
-            bool silence = (descriptor.flags & QuantumFlagSilence) != 0;
-            for (uint32_t index = 0; index < descriptor.frameCount; ++index) {
-                float sample = AppendRollingSample(
-                    silence ? 0.0f
-                            : gCapture.sampleRing[(descriptor.sampleStart + index) %
-                                          kRingCapacity]);
-                MSHFAudioActivity::Observation observation;
-                if (gAnalyzer.activityAccumulator.Append(sample, sampleRate,
-                                                &observation)) {
-                    gAnalyzer.activityGate.Observe(observation);
-                }
+            if (descriptor.flags & QuantumFlagSilence) {
+                AppendAudio(nullptr, descriptor.frameCount, sampleRate);
+            } else {
+                const uint32_t offset =
+                    (uint32_t)(descriptor.sampleStart % kRingCapacity);
+                const uint32_t first =
+                    std::min(descriptor.frameCount, kRingCapacity - offset);
+                AppendAudio(gCapture.sampleRing + offset, first, sampleRate);
+                AppendAudio(gCapture.sampleRing, descriptor.frameCount - first,
+                            sampleRate);
             }
             received = true;
         }
@@ -809,6 +659,7 @@ void DrainAudioRing(uint64_t now) {
     }
     gCapture.descriptorRead.store(read, std::memory_order_release);
     if (received) {
+        gAnalyzer.freshAudio = true;
         gAnalyzer.lastAudioNs = now;
     } else if (gAnalyzer.lastAudioNs) {
         gAnalyzer.activityGate.ObserveCaptureAge(now - gAnalyzer.lastAudioNs);

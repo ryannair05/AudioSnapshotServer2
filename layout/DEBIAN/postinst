@@ -1,0 +1,8 @@
+#!/bin/sh
+# Up to iOS 17, an audio daemon captures. It loads the tweak only when it starts, which
+# a respring doesn't make it do.
+if [ "$1" = configure ] &&
+    dpkg --compare-versions "$(dpkg-query -W -f '${Version}' firmware)" lt 18; then
+    killall mediaserverd audiomxd 2>/dev/null
+fi
+exit 0

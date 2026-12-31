@@ -11,22 +11,14 @@ enum class Action : uint8_t {
     Unsubscribe,
 };
 
-inline Action Classify(const MSHFPacketHeader &header,
-                       uint64_t serverInstanceID) {
-    if (header.clientSessionID == 0 || header.sequence == 0) {
-        return Action::Reject;
-    }
-    if (header.type == MSHFMessageTypeSubscribe) {
-        if (header.payloadLength != MSHF_PROTOCOL_SUBSCRIBE_PAYLOAD_SIZE ||
-            (header.serverInstanceID != 0 &&
-             header.serverInstanceID != serverInstanceID)) {
-            return Action::Reject;
-        }
+/// A client may outlive the server it first subscribed to, so the server instance
+/// it last heard from is no reason to turn it away.
+inline Action Classify(const MSHFPacketHeader &header) {
+    if (header.type == MSHFMessageTypeSubscribe &&
+        header.payloadLength == MSHF_PROTOCOL_SUBSCRIBE_PAYLOAD_SIZE) {
         return Action::Subscribe;
     }
-    if (header.type == MSHFMessageTypeUnsubscribe &&
-        header.payloadLength == 0 && serverInstanceID != 0 &&
-        header.serverInstanceID == serverInstanceID) {
+    if (header.type == MSHFMessageTypeUnsubscribe && header.payloadLength == 0) {
         return Action::Unsubscribe;
     }
     return Action::Reject;

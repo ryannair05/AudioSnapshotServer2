@@ -11,8 +11,8 @@
 #include <Accelerate/Accelerate.h>
 #include <AudioToolbox/AudioToolbox.h>
 #include <dispatch/dispatch.h>
-#include <mach/mach_time.h>
 #include <netinet/in.h>
+#include <time.h>
 
 #include "ActiveSourceToken.h"
 #include "AudioActivityGate.h"
@@ -26,7 +26,8 @@ namespace MSHFServer {
 
 constexpr uint32_t kCandidateCapacity = 16;
 constexpr uint32_t kSourceSlotCount = 2;
-constexpr uint32_t kRingCapacity = 16384;
+/// At least a tenth of a second at 192 kHz, plus the timer's leeway.
+constexpr uint32_t kRingCapacity = 32768;
 constexpr uint32_t kDescriptorCapacity = 256;
 constexpr uint32_t kMaximumQuantum = 4096;
 constexpr uint32_t kAnalysisFrames = 2048;
@@ -34,17 +35,25 @@ constexpr uint32_t kFFTLog2 = 11;
 constexpr uint32_t kFeatureCount = MSHF_PROTOCOL_MAX_FEATURE_VALUES;
 constexpr uint32_t kFFTComplexCount = kAnalysisFrames / 2;
 constexpr uint32_t kFFTBinCount = (kAnalysisFrames / 2) + 1;
+/// The mean square of a Hann window of any length.
+constexpr float kHannPowerGain = 0.375f;
+/// Louder than any audio. Nothing beyond it, infinite or NaN reaches the analysis.
+constexpr float kMaximumSampleMagnitude = 8.0f;
 // Intersections between two ordered interval partitions are bounded by the
 // combined partition sizes. One spare entry keeps the proof conservative at
 // shared floating-point boundaries.
 constexpr uint32_t kMaximumBandWeights = kFFTBinCount + kFeatureCount + 1;
 constexpr uint32_t kClientCapacity = 32;
 constexpr uint32_t kMaximumDatagramsPerRead = 64;
-constexpr uint16_t kMinimumAnalysisRate = 24;
+constexpr uint16_t kMinimumRate = 5;
+constexpr uint16_t kMaximumRate = 60;
+/// Audio is analyzed at least this often, however slow the clients are.
+constexpr uint16_t kMinimumTickRate = 10;
+/// The tap delivers directly to the control queue; this only notices silence/stalls.
+constexpr uint64_t kTapWatchdogNs = UINT64_C(500) * NSEC_PER_MSEC;
 constexpr uint64_t kGateClosed = UINT64_C(1) << 63;
 constexpr uint64_t kGateCountMask = ~kGateClosed;
 constexpr uint64_t kClientTimeoutNs = UINT64_C(15) * NSEC_PER_SEC;
-constexpr uint64_t kSilenceHeartbeatNs = UINT64_C(2) * NSEC_PER_SEC;
 
 static_assert(std::atomic<bool>::is_always_lock_free);
 static_assert(std::atomic<uint32_t>::is_always_lock_free);
@@ -54,13 +63,6 @@ static_assert(kSourceSlotCount <= MSHFActiveSourceToken::kSlotMask + 1,
 static_assert((UINT32_C(1) << kFFTLog2) == kAnalysisFrames,
               "FFT order must match the analysis frame count");
 
-enum class CaptureLayout : uint8_t {
-    Unsupported = 0,
-    MonoFloat32,
-    InterleavedStereoFloat32,
-    NonInterleavedStereoFloat32,
-};
-
 struct Candidate {
     AudioUnit unit;
     uint64_t generation;
@@ -69,26 +71,19 @@ struct Candidate {
     bool initialized;
 };
 
+/// What is captured: always bus 0 of one unit.
 struct SourceDescription {
     AudioUnit unit;
     uint64_t candidateGeneration;
-    uint32_t bus;
     AudioStreamBasicDescription format;
-    CaptureLayout layout;
-    uint32_t maximumFrames;
     bool valid;
 };
 
 struct CaptureSource {
     std::atomic<uint64_t> sourceGeneration;
-    AudioUnit unit;
-    uint64_t candidateGeneration;
-    uint64_t streamEpoch;
-    uint32_t bus;
-    AudioStreamBasicDescription format;
-    CaptureLayout layout;
-    uint32_t maximumFrames;
     std::atomic<uint64_t> gate;
+    uint64_t streamEpoch;
+    SourceDescription description;
 };
 
 struct SourceDrainHandle {
@@ -122,6 +117,8 @@ enum CaptureFault : uint32_t {
 
 struct Client {
     bool used;
+    /// Set for a client in this process, which has no address and doesn't expire.
+    MSHFFrameReceiver receiver;
     sockaddr_in address;
     uint64_t sessionID;
     uint64_t lastSeenNs;
@@ -132,26 +129,28 @@ struct Client {
     uint16_t graceSeconds;
 };
 
-struct FeatureFrame {
-    uint64_t streamEpoch;
-    uint32_t status;
-    float sampleRate;
-    float rms;
-    float peak;
-    float waveform[kFeatureCount];
-    float spectrum[kFeatureCount];
-};
-
-struct BandWeight {
-    uint16_t bin;
-    float weight;
-};
-
 struct RuntimeState {
+    /// Set once at startup: samples come from ProcessTapSource.cpp, not hooks.
+    bool usesProcessTap = false;
     dispatch_queue_t controlQueue = nullptr;
-    void *controlQueueKey = nullptr;
     uint64_t serverInstanceID = 0;
-    mach_timebase_info_data_t timebase{};
+    MSHFLocalServer localServer{};
+    std::atomic<bool> localServerReady{false};
+};
+
+/// Stands for the process tap where the engine identifies a source by its unit.
+/// Never passed to AudioToolbox.
+inline const AudioUnit kProcessTapUnit = reinterpret_cast<AudioUnit>(1);
+constexpr AudioStreamBasicDescription kProcessTapFormat = {
+    48000.0,
+    kAudioFormatLinearPCM,
+    kAudioFormatFlagsNativeFloatPacked,
+    sizeof(float),
+    1,
+    sizeof(float),
+    1,
+    32,
+    0,
 };
 
 struct CaptureEngineState {
@@ -173,9 +172,6 @@ struct CaptureEngineState {
     MSHFLifecyclePolicy::Backoff transitionBackoff{};
     bool sourceQuarantined[kSourceSlotCount]{};
     uint64_t quarantinedGeneration[kSourceSlotCount]{};
-    uint64_t candidateSaturationCount = 0;
-    uint64_t sourceDrainTimeoutCount = 0;
-    uint64_t sourceQuarantineCount = 0;
     uint64_t streamEpoch = 0;
     alignas(64) float sampleRing[kRingCapacity]{};
     QuantumDescriptor descriptorRing[kDescriptorCapacity]{};
@@ -193,6 +189,8 @@ struct FeatureAnalyzerState {
     uint64_t lastAudioNs = 0;
     MSHFAudioActivity::EnergyAccumulator activityAccumulator{};
     MSHFAudioActivity::Gate activityGate{};
+    /// Samples arrived since the last produced frame.
+    bool freshAudio = false;
     bool dspDiscontinuity = false;
     bool nonFiniteInputPending = false;
     float rawWindow[kAnalysisFrames]{};
@@ -201,16 +199,16 @@ struct FeatureAnalyzerState {
     float fftSplitImag[kFFTComplexCount]{};
     float fftPower[kFFTBinCount]{};
     float hannWindow[kAnalysisFrames]{};
-    BandWeight bandWeights[kMaximumBandWeights]{};
+    /// Each band is a run of consecutive bins whose weights sum to one.
+    float bandWeights[kMaximumBandWeights]{};
     uint16_t bandWeightOffsets[kFeatureCount + 1]{};
-    float bandWeightSums[kFeatureCount]{};
+    uint16_t bandFirstBins[kFeatureCount]{};
     float bandDecibels[kFeatureCount]{};
     float spectrumTargets[kFeatureCount]{};
     float smoothedSpectrum[kFeatureCount]{};
     float smoothedRMS = 0;
     float smoothedPeak = 0;
     float bandSampleRate = 0;
-    float windowPowerGain = 1;
     uint64_t lastAnalysisNs = 0;
     FFTSetup fftSetup = nullptr;
 };
@@ -222,14 +220,11 @@ struct FeatureServerState {
     uint64_t datagramSequence = 0;
     Client clients[kClientCapacity]{};
     uint32_t requestedFeatureMask = 0;
-    uint16_t drainRate = kMinimumAnalysisRate;
-    uint16_t productionRate = 5;
-    MSHFFeaturePacer productionPacer{};
+    /// How often audio is analyzed: the highest rate a client asked for, or more.
+    uint16_t tickRate = kMinimumTickRate;
+    uint64_t timerIntervalNs = 0;
     MSHFSilencePacer silencePacer{};
     uint64_t idleGeneration = 0;
-    uint64_t clientSaturationCount = 0;
-    uint64_t socketReadErrorCount = 0;
-    int lastSocketError = 0;
 };
 
 extern RuntimeState gRuntime;
@@ -248,27 +243,36 @@ bool GateEnter(CaptureSource *source);
 void GateExit(CaptureSource *source);
 void CloseGate(CaptureSource *source);
 bool WaitForSourceDrain(SourceDrainHandle handle);
-bool RegisterCandidate(AudioUnit unit, bool initialized);
+/// Whether a unit mixes the output, so that it can be a candidate. Any thread.
+bool IsEligibleUnit(AudioUnit unit);
+/// Adds an eligible unit that has been initialized, and captures from it.
+void RegisterCandidate(AudioUnit unit);
 void RequestRefreshForPropertyChange(AudioUnit unit);
 CandidateRollback DeactivateCandidate(AudioUnit unit);
 void RestoreCandidate(const CandidateRollback &rollback);
 void RestoreCandidateWithoutPublication(const CandidateRollback &rollback);
 void CommitCandidateDeactivation(const CandidateRollback &rollback,
                                  bool dispose);
-void CaptureRenderedAudio(CaptureSource *source,
-                          AudioUnitRenderActionFlags actionFlags,
-                          UInt32 frames, const AudioBufferList *buffers);
-Candidate *NewestInitializedCandidate();
-bool DescribeBestSource(Candidate *preferred, SourceDescription *description);
-bool SourceMatchesDescription(const CaptureSource *source,
-                              const SourceDescription &description);
+void CaptureFromUnit(AudioUnit unit, UInt32 bus,
+                     AudioUnitRenderActionFlags actionFlags, UInt32 frames,
+                     const AudioBufferList *buffers);
+/// Starts the tap, or retunes it to the current tick rate.
+void StartProcessTap();
+void RestartProcessTapIfStopped();
+void StopProcessTap();
+/// Direct control-queue delivery for the AudioQueue process tap.
+void ProcessTapSamplesOnControlQueue(const float *samples, uint32_t count);
+bool DescribeBestSource(SourceDescription *description);
+bool SameDescription(const SourceDescription &left,
+                     const SourceDescription &right);
 SourceDrainHandle BeginTransition(const SourceDescription *description);
-void RefreshActiveSource();
+/// Captures from the best unit there is, if any. Does nothing if it already does.
+SourceDrainHandle RefreshActiveSource();
 void DrainAudioRing(uint64_t now);
 void ResetDSPState(bool preserveQualifiedActivity);
 void ResetSpectrumSmoothing();
-float AppendRollingSample(float sample);
-bool ProduceFeatureFrame(uint64_t now, FeatureFrame *frame);
+void AppendAudio(const float *samples, uint32_t count, double sampleRate);
+bool ProduceFeatureFrame(uint64_t now, MSHFFeatureFrame *frame);
 bool ConfigureDSP();
 bool ConfigureInfrastructure();
 uint32_t ClientCountOnControlQueue();

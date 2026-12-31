@@ -4,9 +4,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/// Delivers at an average rate from ticks that need not be regular. Zero means
+/// the next tick delivers.
 typedef struct {
-    uint32_t phase;
-    bool deliverImmediately;
+    uint64_t nextDueNs;
 } MSHFFeaturePacer;
 
 typedef struct {
@@ -20,38 +21,32 @@ typedef enum {
     MSHFSilencePacerDeliverTransition,
 } MSHFSilencePacerDecision;
 
-static inline void MSHFResetFeaturePacer(MSHFFeaturePacer *pacer) {
-    if (!pacer) {
-        return;
-    }
-    pacer->phase = 0;
-    pacer->deliverImmediately = true;
+static inline uint64_t MSHFFeatureInterval(uint16_t rate) {
+    return UINT64_C(1000000000) / rate;
+}
+
+/// A tick up to a quarter of an interval early counts, so jitter doesn't cost a
+/// frame.
+static inline bool MSHFFeaturePacerIsDue(const MSHFFeaturePacer *pacer,
+                                         uint16_t rate, uint64_t now) {
+    return now + MSHFFeatureInterval(rate) / 4 >= pacer->nextDueNs;
 }
 
 static inline bool MSHFFeaturePacerShouldDeliver(MSHFFeaturePacer *pacer,
-                                                 uint16_t clientRate,
-                                                 uint16_t analysisRate) {
-    if (!pacer || clientRate == 0 || analysisRate == 0 ||
-        clientRate > analysisRate) {
+                                                 uint16_t rate, uint64_t now) {
+    if (!MSHFFeaturePacerIsDue(pacer, rate, now)) {
         return false;
     }
-    if (pacer->deliverImmediately) {
-        pacer->deliverImmediately = false;
-        pacer->phase = 0;
-        return true;
+    const uint64_t interval = MSHFFeatureInterval(rate);
+    // Keep the average rate; after a gap, start again from now.
+    pacer->nextDueNs += interval;
+    if (pacer->nextDueNs <= now) {
+        pacer->nextDueNs = now + interval;
     }
-    pacer->phase += clientRate;
-    if (pacer->phase < analysisRate) {
-        return false;
-    }
-    pacer->phase -= analysisRate;
     return true;
 }
 
 static inline void MSHFResetSilencePacer(MSHFSilencePacer *pacer) {
-    if (!pacer) {
-        return;
-    }
     pacer->lastSilenceDeliveryNs = 0;
     pacer->silenceObserved = false;
 }
@@ -59,9 +54,6 @@ static inline void MSHFResetSilencePacer(MSHFSilencePacer *pacer) {
 static inline MSHFSilencePacerDecision
 MSHFSilencePacerShouldDeliver(MSHFSilencePacer *pacer, bool silence,
                               uint64_t now, uint64_t heartbeatIntervalNs) {
-    if (!pacer) {
-        return MSHFSilencePacerSuppress;
-    }
     if (!silence) {
         const bool transition = pacer->silenceObserved;
         pacer->silenceObserved = false;
@@ -74,8 +66,7 @@ MSHFSilencePacerShouldDeliver(MSHFSilencePacer *pacer, bool silence,
         pacer->lastSilenceDeliveryNs = now;
         return MSHFSilencePacerDeliverTransition;
     }
-    if (heartbeatIntervalNs != 0 &&
-        now - pacer->lastSilenceDeliveryNs >= heartbeatIntervalNs) {
+    if (now - pacer->lastSilenceDeliveryNs >= heartbeatIntervalNs) {
         pacer->lastSilenceDeliveryNs = now;
         return MSHFSilencePacerDeliver;
     }

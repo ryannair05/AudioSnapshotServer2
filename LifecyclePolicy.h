@@ -17,9 +17,6 @@ struct Backoff {
 };
 
 inline uint64_t NextDelay(Backoff *backoff) {
-    if (!backoff) {
-        return kMaximumBackoffNs;
-    }
     const uint64_t delay = backoff->delayNs;
     backoff->delayNs =
         std::min(delay * 2, kMaximumBackoffNs);
