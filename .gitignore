@@ -1,3 +1,13 @@
 .theos/
 .DS_Store
 packages/*.deb
+/Tests/ProtocolTests
+/Tests/DSPTests
+/Tests/PacingTests
+/Tests/SourceTokenTests
+/Tests/ActivityGateTests
+/Tests/CaptureTests
+/Tests/DeliveryTests
+/Tests/TapTests
+/Tests/DeviceProbe
+/Tests/Benchmark
